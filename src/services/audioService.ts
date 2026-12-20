@@ -14,7 +14,9 @@ import {
   isDirectAudioStream,
   isLocalTrack,
   resolveLocalAudioSource,
-  resolvePlaybackFailover
+  resolvePlaybackFailover,
+  cleanSongTitle,
+  tryResolveFastPathYoutubeStream
 } from './audioStreamResolver';
 import { matchYouTubeToCatalog } from './catalogMatcher';
 import { resolveYoutubeAudioStream } from './youtubeAudioResolver';
@@ -417,7 +419,164 @@ export class AudioService {
     this.notify();
   }
 
-  public async playSong(song: Song, audioSourceUrl?: string): Promise<void> {
+  /**
+   * Proactively pre-resolves direct 320kbps audio stream URLs (or native storage URIs)
+   * for an upcoming track so native ExoPlayer can pre-buffer and transition gaplessly (< 50ms).
+   */
+  public async preResolveDirectStreamUrl(song: Song): Promise<string | null> {
+    if (!song) return null;
+
+    // 1. Local device track path
+    if (isLocalTrack(song)) {
+      const local = resolveLocalAudioSource(song);
+      if (local?.rawNativeSource || local?.source) {
+        const localUri = local.rawNativeSource || (song as any).contentUri || song.path || local.source;
+        song.filePath = localUri;
+        song.path = localUri;
+        return localUri;
+      }
+    }
+
+    // 2. Offline cached track
+    try {
+      const isDownloaded = await downloadService.isTrackDownloaded(song.id);
+      if (isDownloaded) {
+        if (Capacitor.isNativePlatform()) {
+          const nativeUri = await androidMediaBridge.ensureNativeOfflineAudio(song);
+          if (nativeUri) {
+            song.filePath = nativeUri;
+            song.path = nativeUri;
+            song.isDirectAudioStream = true;
+            return nativeUri;
+          }
+        }
+        const cachedUrl = await downloadService.getCachedAudioUrl(song.id);
+        if (cachedUrl) {
+          song.filePath = cachedUrl;
+          song.path = cachedUrl;
+          song.isDirectAudioStream = true;
+          return cachedUrl;
+        }
+      }
+    } catch (err) {
+      console.warn('[AudioService] Pre-resolve offline cache check notice:', err);
+    }
+
+    // 3. Existing valid direct stream URL
+    if (
+      song.filePath &&
+      (song.filePath.startsWith('http://') || song.filePath.startsWith('https://')) &&
+      (song.filePath.includes('saavncdn.com') ||
+       song.filePath.includes('googlevideo.com') ||
+       song.filePath.includes('.m4a') ||
+       song.filePath.includes('.mp3') ||
+       song.filePath.includes('nadeko.net') ||
+       song.filePath.includes('piped') ||
+       song.filePath.includes('invidious'))
+    ) {
+      return song.filePath;
+    }
+
+    // 4. Online track: Saavn 320k Catalog Match or fast-path YouTube stream
+    const ytVideoId = extractYouTubeVideoId(song);
+    if (ytVideoId) {
+      // 4.1 Authorized catalog matching with hard gates
+      try {
+        const matchResult = await matchYouTubeToCatalog(
+          song.title,
+          song.artist !== 'YouTube' ? song.artist : undefined,
+          song.duration,
+          ytVideoId,
+          song.coverArt || song.artwork
+        );
+        if (matchResult.status === 'MATCHED' && matchResult.streamUrl) {
+          song.filePath = matchResult.streamUrl;
+          song.path = matchResult.streamUrl;
+          song.format = '320k AAC';
+          song.bitrate = 320;
+          song.isSaavn = true;
+          song.isForegroundOnly = false;
+          song.playbackMode = 'direct-catalog';
+          (song as any).isDirectAudioStream = true;
+          if (matchResult.song.artwork && !song.coverArt) {
+            song.coverArt = matchResult.song.artwork;
+            song.artwork = matchResult.song.artwork;
+          }
+          return matchResult.streamUrl;
+        }
+      } catch (matchErr) {
+        console.warn('[AudioService] Pre-resolve catalog match notice:', matchErr);
+      }
+
+      // 4.2 Fast-path direct stream extraction (M4A)
+      try {
+        const fastPath = await tryResolveFastPathYoutubeStream(ytVideoId);
+        if (fastPath && fastPath.audioUrl) {
+          song.filePath = fastPath.audioUrl;
+          song.path = fastPath.audioUrl;
+          song.format = fastPath.format || 'M4A';
+          song.bitrate = fastPath.bitrate || 160;
+          song.isForegroundOnly = false;
+          song.playbackMode = 'direct-catalog';
+          (song as any).isDirectAudioStream = true;
+          return fastPath.audioUrl;
+        }
+      } catch (streamErr) {
+        console.warn('[AudioService] Pre-resolve fast path stream notice:', streamErr);
+      }
+    } else if (song.title) {
+      // 4.3 Direct JioSaavn search for 320kbps stream
+      try {
+        const searchResults = await searchJioSaavn(cleanSongTitle(song.title, song.artist));
+        if (searchResults.length > 0 && searchResults[0].filePath) {
+          const directUrl = searchResults[0].filePath;
+          song.filePath = directUrl;
+          song.path = directUrl;
+          song.isSaavn = true;
+          song.isForegroundOnly = false;
+          song.playbackMode = 'direct-catalog';
+          (song as any).isDirectAudioStream = true;
+          if (searchResults[0].coverArt && !song.coverArt) {
+            song.coverArt = searchResults[0].coverArt;
+            song.artwork = searchResults[0].coverArt;
+          }
+          return directUrl;
+        }
+      } catch (saavnErr) {
+        console.warn('[AudioService] Pre-resolve JioSaavn search notice:', saavnErr);
+      }
+    }
+
+    return song.filePath || song.path || null;
+  }
+
+  /**
+   * Lookahead batch pre-resolution: resolves upcoming tracks in queue
+   * so they are immediately bufferable by native ExoPlayer or HTML5 Audio.
+   */
+  public async preResolveUpcomingQueue(songs: Song[], maxLookahead = 8): Promise<Song[]> {
+    if (!songs || songs.length === 0) return [];
+    const window = songs.slice(0, maxLookahead);
+    const resolvedList: Song[] = [];
+
+    for (const song of window) {
+      try {
+        const uri = await this.preResolveDirectStreamUrl(song);
+        if (uri) {
+          song.filePath = uri;
+          song.path = uri;
+        }
+        resolvedList.push(song);
+      } catch (err) {
+        console.warn('[AudioService] Failed pre-resolving track in upcoming queue:', err);
+        resolvedList.push(song);
+      }
+    }
+
+    return resolvedList;
+  }
+
+  public async playSong(song: Song, audioSourceUrl?: string, options?: { skipNativeStop?: boolean }): Promise<void> {
     const thisRequestId = ++this.playRequestId;
 
     this.isUserPaused = false;
@@ -432,15 +591,29 @@ export class AudioService {
     }
     downloadService.revokeCachedAudioUrl();
 
-    // Stop native playback if active before switching tracks/engines
-    if (this.isUsingNativePlayer) {
+    // Stop native playback only when switching away from native player or explicitly requested.
+    // If running on native platform and new track is also a native playback candidate,
+    // do not prematurely kill native player to preserve ExoPlayer pipeline and native queue continuity.
+    const willPlayNative = Capacitor.isNativePlatform() && !song.isLiveRadio;
+    if (this.isUsingNativePlayer && !willPlayNative && !options?.skipNativeStop) {
       this.isUsingNativePlayer = false;
       this.isNativePlaying = false;
+      if (Capacitor.isNativePlatform()) {
+        audioWatchdog.pauseSilentAudioAnchor(this.audio);
+      }
       androidMediaBridge.stopNative().catch(() => {});
     }
 
     // 0. Live Radio Direct Playback Path
     if (song.isLiveRadio) {
+      if (this.isUsingNativePlayer) {
+        this.isUsingNativePlayer = false;
+        this.isNativePlaying = false;
+        if (Capacitor.isNativePlatform()) {
+          audioWatchdog.pauseSilentAudioAnchor(this.audio);
+        }
+        androidMediaBridge.stopNative().catch(() => {});
+      }
       this.isUsingCloudPlayer = false;
       cloudPlayerService.pause();
       this.audio.pause();
@@ -469,6 +642,7 @@ export class AudioService {
         if (localSource) {
           if (Capacitor.isNativePlatform()) {
             this.audio.pause();
+            audioWatchdog.startSilentAudioAnchor(this.audio);
             this.isUsingNativePlayer = true;
             this.currentSong = song;
             this.nativeCurrentPosition = this.pendingStartTime;
@@ -507,6 +681,7 @@ export class AudioService {
 
         if (Capacitor.isNativePlatform()) {
           this.audio.pause();
+          audioWatchdog.startSilentAudioAnchor(this.audio);
           this.isUsingNativePlayer = true;
           this.currentSong = song;
           this.nativeCurrentPosition = this.pendingStartTime;
@@ -624,6 +799,14 @@ export class AudioService {
       }
 
       // 5.3 Foreground-Only YouTube IFrame Player (Transparently foreground only when direct stream is unavailable)
+      if (this.isUsingNativePlayer) {
+        this.isUsingNativePlayer = false;
+        this.isNativePlaying = false;
+        if (Capacitor.isNativePlatform()) {
+          audioWatchdog.pauseSilentAudioAnchor(this.audio);
+        }
+        androidMediaBridge.stopNative().catch(() => {});
+      }
       song.isForegroundOnly = true;
       song.playbackMode = 'youtube-foreground';
       this.isUsingCloudPlayer = true;
@@ -666,6 +849,7 @@ export class AudioService {
       if (Capacitor.isNativePlatform() && source && (source.startsWith('http://') || source.startsWith('https://'))) {
         if (thisRequestId !== this.playRequestId) return;
         this.audio.pause();
+        audioWatchdog.startSilentAudioAnchor(this.audio);
         this.isUsingNativePlayer = true;
         this.currentSong = song;
         this.nativeCurrentPosition = this.pendingStartTime;
@@ -676,6 +860,15 @@ export class AudioService {
         this.pendingStartTime = 0;
         this.notify();
         return;
+      }
+
+      if (this.isUsingNativePlayer) {
+        this.isUsingNativePlayer = false;
+        this.isNativePlaying = false;
+        if (Capacitor.isNativePlatform()) {
+          audioWatchdog.pauseSilentAudioAnchor(this.audio);
+        }
+        androidMediaBridge.stopNative().catch(() => {});
       }
 
       await this.playDirectHtml5Audio(song, source, thisRequestId);
@@ -889,9 +1082,11 @@ export class AudioService {
           this.nativeCurrentPosition = position;
           this.nativeDuration = song.duration || 0;
           this.isNativePlaying = wasPlaying;
+          audioWatchdog.startSilentAudioAnchor(this.audio);
           await androidMediaBridge.playNativeTrack(song, nativeUri, position);
           if (!wasPlaying) {
             await androidMediaBridge.pauseNative();
+            audioWatchdog.pauseSilentAudioAnchor(this.audio);
           }
           this.notify();
           console.log(`⚡ Seamlessly hot-swapped "${song.title}" to native ExoPlayer at ${position.toFixed(1)}s`);
@@ -930,6 +1125,9 @@ export class AudioService {
     if (this.isUsingNativePlayer) {
       this.isNativePlaying = false;
       androidMediaBridge.pauseNative().catch(() => {});
+      if (Capacitor.isNativePlatform()) {
+        audioWatchdog.pauseSilentAudioAnchor(this.audio);
+      }
     } else if (this.isUsingCloudPlayer) {
       cloudPlayerService.pause();
       this.isCloudPlaying = false;
@@ -947,6 +1145,9 @@ export class AudioService {
     audioEffectsService.resume();
     if (this.isUsingNativePlayer) {
       this.isNativePlaying = true;
+      if (Capacitor.isNativePlatform()) {
+        audioWatchdog.startSilentAudioAnchor(this.audio);
+      }
       await androidMediaBridge.resumeNative();
       this.notify();
       return;
@@ -1010,6 +1211,41 @@ export class AudioService {
           await this.playSong(this.currentSong);
         }
       }
+    }
+  }
+
+  /**
+   * Handles native ExoPlayer gapless track transition without tearing down or restarting audio pipeline.
+   * Updates state, resets accumulators, maintains silent audio anchor, and notifies UI listeners.
+   */
+  public handleNativeTrackTransition(song: Song): void {
+    this.currentSong = song;
+    this.nativeCurrentPosition = 0;
+    this.nativeDuration = song.duration || 0;
+    this.isUsingNativePlayer = true;
+    this.isNativePlaying = true;
+    this.accumulatedListenSeconds = 0;
+    this.hasCountedMeaningfulPlay = false;
+    this.lastTimeUpdateSecond = 0;
+    this.isUserPaused = false;
+    if (Capacitor.isNativePlatform()) {
+      audioWatchdog.startSilentAudioAnchor(this.audio);
+    }
+    this.notify();
+  }
+
+  /**
+   * Stops native playback and cleanly pauses the silent audio anchor.
+   */
+  public async stopNativePlayback(): Promise<void> {
+    if (this.isUsingNativePlayer) {
+      this.isUsingNativePlayer = false;
+      this.isNativePlaying = false;
+      if (Capacitor.isNativePlatform()) {
+        audioWatchdog.pauseSilentAudioAnchor(this.audio);
+      }
+      await androidMediaBridge.stopNative().catch(() => {});
+      this.notify();
     }
   }
 

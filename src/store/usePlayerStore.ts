@@ -9,7 +9,12 @@ import { generateFairShuffleIndices, generatePureRandomIndices, reshuffleUpcomin
 import { auraFlowService, FlowContext, DiscoveryPreference } from '../services/auraFlowService';
 import { playbackSessionService } from '../services/playbackSessionService';
 import { isLocalTrack } from '../services/audioStreamResolver';
-import { registerMediaActionHandler } from '../services/androidMediaBridge';
+import {
+  registerMediaActionHandler,
+  androidMediaBridge,
+  compileEffectiveUpcomingQueue,
+  NativePlaybackState
+} from '../services/androidMediaBridge';
 
 export interface QueueToastState {
   id: number;
@@ -119,6 +124,11 @@ export interface PlayerStoreState {
   // Session Persistence Actions
   restorePlaybackSession: () => Promise<boolean>;
   persistSessionImmediate: () => void;
+
+  // Native Queue & Screen Wake Sync Actions
+  syncNativeQueue: () => Promise<void>;
+  ensureAuraFlowBuffer: () => Promise<void>;
+  syncFromNativeState: (state?: NativePlaybackState) => Promise<void>;
 }
 
 const playedHistorySongsMap = new Map<string, Song>();
@@ -225,6 +235,317 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     get().nextSong();
   });
 
+  // Aura Flow buffer engine: maintains 10-15 upcoming tracks for Spotify-grade non-stop continuous playback
+  const TARGET_AURA_BUFFER = 15;
+  const MIN_AURA_THRESHOLD = 5;
+  let isBufferingAuraFlow = false;
+
+  const ensureAuraFlowBuffer = async () => {
+    if (isBufferingAuraFlow) return;
+    const state = get();
+    if (!state.isAuraFlow || !state.currentSong || state.queue.length === 0 || isLocalTrack(state.currentSong)) return;
+
+    // In shuffle mode, check position within shuffled order; in sequential mode, check queueIndex
+    const currentPos =
+      state.isShuffle && state.shuffledQueueOrder && state.shuffledQueueOrder.length === state.queue.length
+        ? state.shuffledQueueOrder.indexOf(state.queueIndex)
+        : -1;
+
+    const upcomingCount =
+      state.isShuffle && currentPos !== -1
+        ? state.shuffledQueueOrder.length - 1 - currentPos
+        : state.queue.length - 1 - state.queueIndex;
+
+    if (upcomingCount < MIN_AURA_THRESHOLD) {
+      isBufferingAuraFlow = true;
+      try {
+        const countNeeded = Math.min(TARGET_AURA_BUFFER - upcomingCount, 15);
+        const libState = useLibraryStore.getState();
+        let workingQueue = [...state.queue];
+        const generatedTracks: Song[] = [];
+
+        for (let i = 0; i < countNeeded; i++) {
+          const lastTrack = workingQueue[workingQueue.length - 1] || state.currentSong;
+          const context: FlowContext = {
+            currentSong: lastTrack,
+            queue: workingQueue,
+            queueIndex: state.queueIndex,
+            playbackHistory: [...state.playbackHistory, ...generatedTracks.map((t) => t.id)],
+            allSongs: libState.songs || [],
+            downloadedSongIds: libState.downloadedSongIds || new Set(),
+            isOnline: libState.isOnline ?? true
+          };
+
+          const nextTrack = auraFlowService.getNextTrack(context);
+          if (!nextTrack) break;
+
+          const flowSong: Song = {
+            ...nextTrack,
+            isAuraFlow: true,
+            auraReason: nextTrack.auraReason
+          };
+          workingQueue.push(flowSong);
+          generatedTracks.push(flowSong);
+        }
+
+        if (generatedTracks.length > 0) {
+          let newShuffleOrder = state.shuffledQueueOrder;
+          if (state.isShuffle && newShuffleOrder && newShuffleOrder.length > 0) {
+            const startIndex = state.queue.length;
+            const newIndices = generatedTracks.map((_, idx) => startIndex + idx);
+            newShuffleOrder = [...newShuffleOrder, ...newIndices];
+          }
+
+          set({ queue: workingQueue, shuffledQueueOrder: newShuffleOrder });
+
+          // Background lookahead pre-resolution of stream URLs for newly generated tracks
+          if (typeof audioService.preResolveUpcomingQueue === 'function') {
+            audioService
+              .preResolveUpcomingQueue(generatedTracks, 8)
+              .then(async (resolved) => {
+                const toAppend = resolved && resolved.length > 0 ? resolved : generatedTracks;
+                await androidMediaBridge.appendNativeQueue(toAppend);
+              })
+              .catch(() => {
+                androidMediaBridge.appendNativeQueue(generatedTracks).catch(() => {});
+              });
+          } else {
+            androidMediaBridge.appendNativeQueue(generatedTracks).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.warn('[usePlayerStore] ensureAuraFlowBuffer error:', err);
+      } finally {
+        isBufferingAuraFlow = false;
+      }
+    }
+  };
+
+  // Full Native Queue Synchronization Helper
+  const syncNativePlaybackQueue = async (customState?: PlayerStoreState) => {
+    const state = customState || get();
+    if (!state.currentSong) return;
+
+    const effectiveUpcoming = compileEffectiveUpcomingQueue(
+      state.currentSong,
+      state.userQueue,
+      state.queue,
+      state.queueIndex,
+      state.isShuffle,
+      state.shuffledQueueOrder
+    );
+
+    if (effectiveUpcoming.length === 0) return;
+
+    try {
+      await androidMediaBridge.setNativeQueue(
+        effectiveUpcoming,
+        0,
+        state.currentTime || 0,
+        state.isPlaying
+      );
+    } catch (err) {
+      console.warn('[usePlayerStore] Immediate setNativeQueue error:', err);
+    }
+
+    // Background proactive pre-resolution of upcoming direct stream URLs
+    if (typeof audioService.preResolveUpcomingQueue === 'function') {
+      audioService
+        .preResolveUpcomingQueue(effectiveUpcoming, 8)
+        .then(async (resolved) => {
+          if (resolved && resolved.length > 0) {
+            await androidMediaBridge.setNativeQueue(
+              resolved,
+              0,
+              get().currentTime || 0,
+              get().isPlaying
+            );
+          }
+        })
+        .catch((err) => {
+          console.warn('[usePlayerStore] Background preResolveUpcomingQueue error:', err);
+        });
+    }
+  };
+
+  // Screen Wake UI Synchronization Helper (Zero audio restart)
+  const syncFromNativeState = async (explicitState?: NativePlaybackState) => {
+    if (!androidMediaBridge.isNativePlatform()) return;
+    try {
+      const nativeState = explicitState || (await androidMediaBridge.getNativePlaybackState());
+      if (!nativeState || !nativeState.currentTrackId) return;
+
+      const { currentSong, queue, queueIndex, playbackHistory, userQueue } = get();
+
+      const isDifferentTrack = currentSong?.id !== nativeState.currentTrackId;
+      const isDifferentIndex = queueIndex !== nativeState.currentIndex;
+
+      if (isDifferentTrack || isDifferentIndex) {
+        let targetSong: Song | null = null;
+        let targetQueueIndex = queueIndex;
+        let newUserQueue = userQueue;
+
+        if (userQueue && userQueue.length > 0) {
+          const uqIdx = userQueue.findIndex((s) => s.id === nativeState.currentTrackId);
+          if (uqIdx !== -1) {
+            targetSong = userQueue[uqIdx];
+            newUserQueue = userQueue.slice(uqIdx + 1);
+          }
+        }
+
+        if (!targetSong) {
+          const matchingIdx = queue.findIndex((s) => s.id === nativeState.currentTrackId);
+          if (matchingIdx !== -1) {
+            targetSong = queue[matchingIdx];
+            targetQueueIndex = matchingIdx;
+            newUserQueue = [];
+          } else if (nativeState.currentIndex >= 0 && nativeState.currentIndex < queue.length) {
+            targetSong = queue[nativeState.currentIndex];
+            targetQueueIndex = nativeState.currentIndex;
+          }
+        }
+
+        if (targetSong) {
+          const updatedHistory = (currentSong && currentSong.id !== targetSong.id
+            ? [...playbackHistory, currentSong.id]
+            : playbackHistory).slice(-200);
+
+          cacheHistorySong(targetSong);
+          set({
+            currentSong: targetSong,
+            queueIndex: targetQueueIndex,
+            userQueue: newUserQueue,
+            currentTime: nativeState.position,
+            duration: nativeState.duration || targetSong.duration || 0,
+            isPlaying: nativeState.isPlaying,
+            playbackHistory: updatedHistory
+          });
+          persistCurrentSessionImmediate();
+        }
+      } else {
+        set({
+          currentTime: nativeState.position,
+          duration: nativeState.duration || currentSong?.duration || get().duration,
+          isPlaying: nativeState.isPlaying
+        });
+      }
+
+      if (get().isAuraFlow) {
+        ensureAuraFlowBuffer();
+      }
+    } catch (err) {
+      console.warn('[usePlayerStore] Screen wake sync error:', err);
+    }
+  };
+
+  // Gapless native ExoPlayer track transition handler (< 10ms seamless)
+  const handleTrackTransition = (data: { trackId: string; index: number; id?: string }) => {
+    const targetId = data.trackId || data.id || '';
+    const { queue, queueIndex, currentSong, playbackHistory, userQueue } = get();
+
+    if (userQueue && userQueue.length > 0 && (userQueue[0].id === targetId || !targetId)) {
+      const nextQueued = userQueue[0];
+      const updatedHistory = (currentSong ? [...playbackHistory, currentSong.id] : playbackHistory).slice(-200);
+
+      if (currentSong) cacheHistorySong(currentSong);
+      cacheHistorySong(nextQueued);
+
+      set({
+        userQueue: userQueue.slice(1),
+        currentSong: nextQueued,
+        currentTime: 0,
+        duration: nextQueued.duration || 0,
+        isPlaying: true,
+        playbackHistory: updatedHistory
+      });
+
+      if (typeof audioService.handleNativeTrackTransition === 'function') {
+        audioService.handleNativeTrackTransition(nextQueued);
+      }
+
+      if (nextQueued.isAuraFlow) {
+        auraFlowService.recordAuraTrackStart(nextQueued);
+      }
+      ensureAuraFlowBuffer();
+      persistCurrentSessionImmediate();
+      return;
+    }
+
+    let newSong: Song | null = null;
+    let nextIdx = data.index;
+
+    if (targetId) {
+      const foundIdx = queue.findIndex((s) => s.id === targetId);
+      if (foundIdx !== -1) {
+        nextIdx = foundIdx;
+        newSong = queue[foundIdx];
+      }
+    }
+
+    if (!newSong && typeof data.index === 'number' && data.index >= 0 && data.index < queue.length) {
+      nextIdx = data.index;
+      newSong = queue[nextIdx];
+    }
+
+    if (!newSong && queue.length > 0) {
+      const fallbackIdx = queueIndex + 1 < queue.length ? queueIndex + 1 : 0;
+      nextIdx = fallbackIdx;
+      newSong = queue[fallbackIdx];
+    }
+
+    if (newSong) {
+      const updatedHistory = (currentSong ? [...playbackHistory, currentSong.id] : playbackHistory).slice(-200);
+
+      if (currentSong) cacheHistorySong(currentSong);
+      cacheHistorySong(newSong);
+
+      set({
+        currentSong: newSong,
+        queueIndex: nextIdx,
+        currentTime: 0,
+        duration: newSong.duration || 0,
+        isPlaying: true,
+        playbackHistory: updatedHistory
+      });
+
+      if (typeof audioService.handleNativeTrackTransition === 'function') {
+        audioService.handleNativeTrackTransition(newSong);
+      }
+
+      if (newSong.isAuraFlow) {
+        auraFlowService.recordAuraTrackStart(newSong);
+      }
+
+      ensureAuraFlowBuffer();
+      persistCurrentSessionImmediate();
+    }
+  };
+
+  // Hook native ExoPlayer events for Spotify-grade background continuity
+  androidMediaBridge.onTrackTransition((data) => {
+    handleTrackTransition(data);
+  });
+
+  androidMediaBridge.onNeedMoreTracks(() => {
+    ensureAuraFlowBuffer();
+  });
+
+  androidMediaBridge.onScreenWakeSync((nativeState) => {
+    syncFromNativeState(nativeState);
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && androidMediaBridge.isNativePlatform()) {
+        syncFromNativeState();
+      }
+    });
+  }
+
+  if (typeof window !== 'undefined') {
+    androidMediaBridge.init();
+  }
+
   // Central native media action handler (ExoPlayer ended, notification buttons, Bluetooth controls, lock screen)
   registerMediaActionHandler((action, position) => {
     switch (action) {
@@ -295,6 +616,30 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       case 'save_session':
         persistCurrentSessionImmediate();
         break;
+      case 'trackTransition': {
+        const targetTrackId = typeof position === 'object' && position !== null
+          ? (position as any).trackId || (position as any).id || ''
+          : '';
+        const targetIndex = typeof position === 'number'
+          ? position
+          : typeof position === 'object' && position !== null && typeof (position as any).index === 'number'
+          ? (position as any).index
+          : get().queueIndex + 1;
+
+        handleTrackTransition({
+          trackId: targetTrackId,
+          index: targetIndex
+        });
+        break;
+      }
+      case 'needMoreTracks': {
+        ensureAuraFlowBuffer();
+        break;
+      }
+      case 'screen_wake_sync': {
+        syncFromNativeState();
+        break;
+      }
     }
   });
 
@@ -321,52 +666,6 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     if (fromUserQueue) return fromUserQueue;
     return queue.find((s) => s.id === id);
   });
-
-  // Aura Flow buffer helper: maintains max 1 upcoming track buffer when queue is nearing end
-  const ensureAuraFlowBuffer = () => {
-    const state = get();
-    if (state.userQueue && state.userQueue.length > 0) return;
-    if (!state.isAuraFlow || !state.currentSong || state.queue.length === 0 || isLocalTrack(state.currentSong)) return;
-
-    // In shuffle mode, check position within shuffled order; in sequential mode, check queueIndex
-    const currentPos =
-      state.isShuffle && state.shuffledQueueOrder && state.shuffledQueueOrder.length === state.queue.length
-        ? state.shuffledQueueOrder.indexOf(state.queueIndex)
-        : -1;
-
-    const upcomingCount =
-      state.isShuffle && currentPos !== -1
-        ? state.shuffledQueueOrder.length - 1 - currentPos
-        : state.queue.length - 1 - state.queueIndex;
-
-    if (upcomingCount <= 0) {
-      const libState = useLibraryStore.getState();
-      const context: FlowContext = {
-        currentSong: state.currentSong,
-        queue: state.queue,
-        queueIndex: state.queueIndex,
-        playbackHistory: state.playbackHistory,
-        allSongs: libState.songs || [],
-        downloadedSongIds: libState.downloadedSongIds || new Set(),
-        isOnline: libState.isOnline ?? true
-      };
-
-      const nextTrack = auraFlowService.getNextTrack(context);
-      if (nextTrack) {
-        const flowSong: Song = {
-          ...nextTrack,
-          isAuraFlow: true,
-          auraReason: nextTrack.auraReason
-        };
-        const newQueue = [...state.queue, flowSong];
-        let newShuffleOrder = state.shuffledQueueOrder;
-        if (state.isShuffle && newShuffleOrder && newShuffleOrder.length > 0) {
-          newShuffleOrder = [...newShuffleOrder, newQueue.length - 1];
-        }
-        set({ queue: newQueue, shuffledQueueOrder: newShuffleOrder });
-      }
-    }
-  };
 
   return {
     currentSong: null,
@@ -530,6 +829,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (get().isAuraFlow && !isCurrentLocal) {
         setTimeout(() => ensureAuraFlowBuffer(), 100);
       }
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -566,6 +866,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (get().isAuraFlow) {
         setTimeout(() => ensureAuraFlowBuffer(), 100);
       }
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -641,6 +942,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         });
 
         audioService.playSong(nextQueued);
+        syncNativePlaybackQueue();
         persistCurrentSessionImmediate();
         return;
       }
@@ -707,6 +1009,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
             });
             audioService.playSong(smartSong);
             auraFlowService.recordAuraTrackStart(smartSong);
+            syncNativePlaybackQueue();
             return;
           }
         }
@@ -757,6 +1060,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
             audioService.playSong(flowSong);
             auraFlowService.recordAuraTrackStart(flowSong);
             setTimeout(() => ensureAuraFlowBuffer(), 100);
+            syncNativePlaybackQueue();
             return;
           } else {
             audioService.pause();
@@ -802,6 +1106,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
             audioService.playSong(flowSong);
             auraFlowService.recordAuraTrackStart(flowSong);
             setTimeout(() => ensureAuraFlowBuffer(), 100);
+            syncNativePlaybackQueue();
             return;
           } else {
             audioService.pause();
@@ -832,6 +1137,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         if (!isCurrentLocal && get().isAuraFlow) {
           setTimeout(() => ensureAuraFlowBuffer(), 100);
         }
+        syncNativePlaybackQueue();
         persistCurrentSessionImmediate();
       }
     },
@@ -864,6 +1170,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
             playbackHistory: playbackHistory.slice(0, -1)
           });
           audioService.playSong(prevSong);
+          syncNativePlaybackQueue();
           persistCurrentSessionImmediate();
           return;
         } else {
@@ -877,6 +1184,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
               playbackHistory: playbackHistory.slice(0, -1)
             });
             audioService.playSong(cachedSong);
+            syncNativePlaybackQueue();
             persistCurrentSessionImmediate();
             return;
           }
@@ -905,6 +1213,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
             playbackHistory: playbackHistory.slice(0, -1)
           });
           audioService.playSong(prevSong);
+          syncNativePlaybackQueue();
           persistCurrentSessionImmediate();
         }
       }
@@ -941,6 +1250,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         isFairShuffle: isFair,
         shuffledQueueOrder: newOrder
       });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -958,6 +1268,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         shuffleMode: !nextFair ? 'fair' : shuffleMode === 'smart' ? 'smart' : 'fair',
         shuffledQueueOrder: newOrder
       });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -976,6 +1287,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         isShuffle: true,
         shuffleMode: shuffleMode === 'off' ? 'fair' : shuffleMode
       });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -1012,9 +1324,11 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         }
 
         set({ isAuraFlow: false, queue: cleanedQueue, shuffledQueueOrder: newShuffleOrder });
+        syncNativePlaybackQueue();
       } else {
         set({ isAuraFlow: true });
         ensureAuraFlowBuffer();
+        syncNativePlaybackQueue();
       }
     },
 
@@ -1039,9 +1353,11 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         }
 
         set({ isAuraFlow: false, queue: cleanedQueue, shuffledQueueOrder: newShuffleOrder });
+        syncNativePlaybackQueue();
       } else {
         set({ isAuraFlow: true });
         ensureAuraFlowBuffer();
+        syncNativePlaybackQueue();
       }
     },
 
@@ -1071,6 +1387,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           songTitle: song.title
         }
       }));
+      syncNativePlaybackQueue();
     },
 
     addToQueueNext: (song: Song) => {
@@ -1089,6 +1406,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           songTitle: song.title
         }
       }));
+      syncNativePlaybackQueue();
     },
 
     addToQueueEnd: (song: Song) => {
@@ -1117,6 +1435,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
 
         return { queue: newQueue, shuffledQueueOrder: newShuffleOrder };
       });
+      syncNativePlaybackQueue();
     },
 
     addMultipleToQueue: (songs: Song[]) => {
@@ -1146,6 +1465,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
 
         return { queue: newQueue, shuffledQueueOrder: newShuffleOrder };
       });
+      syncNativePlaybackQueue();
     },
 
     removeFromQueue: (index: number) => {
@@ -1165,6 +1485,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           isPlaying: false,
           shuffledQueueOrder: []
         });
+        syncNativePlaybackQueue();
         return;
       }
 
@@ -1190,6 +1511,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         currentSong: nextSongToPlay,
         shuffledQueueOrder: newShuffleOrder
       });
+      syncNativePlaybackQueue();
 
       // BUG-05 fix: If the removed song was the currently playing song, advance playback or pause
       if (isCurrentSong && nextSongToPlay) {
@@ -1216,6 +1538,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       const [movedItem] = newUserQueue.splice(sourceIndex, 1);
       newUserQueue.splice(destinationIndex, 0, movedItem);
       set({ userQueue: newUserQueue });
+      syncNativePlaybackQueue();
     },
 
     reorderContextQueue: (sourceOffset: number, destinationOffset: number) => {
@@ -1253,6 +1576,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         newOrder.splice(absDest, 0, movedIdx);
 
         set({ shuffledQueueOrder: newOrder });
+        syncNativePlaybackQueue();
         persistCurrentSessionImmediate();
         return;
       }
@@ -1293,6 +1617,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       }
 
       set({ queue: newQueue, shuffledQueueOrder: newShuffleOrder });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -1380,6 +1705,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         shuffledQueueOrder: newOrder,
         userQueue: newUserQueue
       });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -1431,6 +1757,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           queue: newQueue,
           shuffledQueueOrder: newOrder
         });
+        syncNativePlaybackQueue();
         persistCurrentSessionImmediate();
         return;
       } else {
@@ -1452,6 +1779,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         queue: newQueue,
         shuffledQueueOrder: newOrder
       });
+      syncNativePlaybackQueue();
       persistCurrentSessionImmediate();
     },
 
@@ -1485,14 +1813,17 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       set((state) => ({
         userQueue: state.userQueue.filter((s) => s.queueItemId !== queueItemId)
       }));
+      syncNativePlaybackQueue();
     },
 
     clearUserQueue: () => {
       set({ userQueue: [] });
+      syncNativePlaybackQueue();
     },
 
     clearQueue: () => {
       set({ userQueue: [] });
+      syncNativePlaybackQueue();
     },
 
     setNowPlayingOpen: (open: boolean) => {
@@ -1633,6 +1964,18 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         console.warn('[usePlayerStore] restorePlaybackSession error:', err);
         return false;
       }
+    },
+
+    syncNativeQueue: async () => {
+      await syncNativePlaybackQueue();
+    },
+
+    ensureAuraFlowBuffer: async () => {
+      await ensureAuraFlowBuffer();
+    },
+
+    syncFromNativeState: async (nativeState?: NativePlaybackState) => {
+      await syncFromNativeState(nativeState);
     }
   };
 });

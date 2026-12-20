@@ -45,6 +45,10 @@ import com.bumptech.glide.Glide;
 import com.bumptech.glide.request.target.CustomTarget;
 import com.bumptech.glide.request.transition.Transition;
 
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.List;
+
 public class AuraAudioService extends Service {
     private static final String TAG = "AuraAudioService";
     public static final String CHANNEL_ID = "aura_music_playback_channel";
@@ -60,22 +64,97 @@ public class AuraAudioService extends Service {
     public static final String ACTION_UPDATE_TRACK = "com.aura.musicplayer.ACTION_UPDATE_TRACK";
     public static final String ACTION_PLAY_NATIVE = "com.aura.musicplayer.ACTION_PLAY_NATIVE";
     public static final String ACTION_STOP_NATIVE = "com.aura.musicplayer.ACTION_STOP_NATIVE";
+    public static final String ACTION_SET_QUEUE = "com.aura.musicplayer.ACTION_SET_QUEUE";
+    public static final String ACTION_APPEND_QUEUE = "com.aura.musicplayer.ACTION_APPEND_QUEUE";
+
+    // Singleton & In-Memory Thread-Safe Queue Transfer
+    private static volatile AuraAudioService serviceInstance;
+    public static AuraAudioService getInstance() { return serviceInstance; }
+
+    private static final Object QUEUE_LOCK = new Object();
+    private static List<TrackItem> pendingQueueList = null;
+    private static int pendingStartIndex = 0;
+    private static long pendingStartPositionMs = 0;
+    private static boolean pendingAutoPlay = true;
+    private static final List<TrackItem> pendingAppendList = new ArrayList<>();
+
+    public static void setPendingQueue(List<TrackItem> tracks, int startIndex, long positionMs, boolean autoPlay) {
+        synchronized (QUEUE_LOCK) {
+            pendingQueueList = (tracks != null) ? new ArrayList<>(tracks) : null;
+            pendingStartIndex = startIndex;
+            pendingStartPositionMs = positionMs;
+            pendingAutoPlay = autoPlay;
+        }
+    }
+
+    public static void appendPendingQueue(List<TrackItem> tracks) {
+        synchronized (QUEUE_LOCK) {
+            if (tracks != null) {
+                pendingAppendList.addAll(tracks);
+            }
+        }
+    }
+
+    // Native TrackItem Model for Multi-Track Playlist Engine
+    public static class TrackItem {
+        public String id;
+        public String title;
+        public String artist;
+        public String album;
+        public String artwork;
+        public String uri;
+        public long durationMs;
+
+        public static TrackItem fromJson(JSONObject obj) {
+            TrackItem t = new TrackItem();
+            t.id = obj.optString("id", "");
+            t.title = obj.optString("title", "Aura Music");
+            t.artist = obj.optString("artist", "Aura Artist");
+            t.album = obj.optString("album", "Aura Collection");
+            t.artwork = obj.optString("artwork", obj.optString("coverArt", ""));
+            t.uri = obj.optString("uri", obj.optString("path", obj.optString("contentUri", "")));
+            double durSec = obj.optDouble("duration", 0.0);
+            t.durationMs = (long) (durSec * 1000);
+            return t;
+        }
+
+        public MediaItem toMediaItem() {
+            String sanitized = sanitizeCapacitorUriStatic(uri);
+            Uri mediaUri = sanitized.startsWith("/")
+                    ? Uri.parse("file://" + sanitized)
+                    : Uri.parse(sanitized);
+
+            androidx.media3.common.MediaMetadata meta = new androidx.media3.common.MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(artist)
+                    .setAlbumTitle(album)
+                    .setArtworkUri(artwork != null && !artwork.isEmpty() ? Uri.parse(artwork) : null)
+                    .build();
+
+            return new MediaItem.Builder()
+                    .setMediaId(id)
+                    .setUri(mediaUri)
+                    .setMediaMetadata(meta)
+                    .setTag(this)
+                    .build();
+        }
+    }
 
     // Track State
-    private String trackId = "";
+    private volatile String trackId = "";
     private String trackTitle = "Aura Music";
     private String trackArtist = "Studio Master";
     private String trackAlbum = "Aura Collection";
     private String artworkUrl = "";
-    private long trackDurationMs = 0;
-    private long currentPositionMs = 0;
-    private boolean isPlaying = false;
+    private volatile long trackDurationMs = 0;
+    private volatile long currentPositionMs = 0;
+    private volatile boolean isPlaying = false;
     private boolean isForegroundActive = false;
     private Bitmap currentArtworkBitmap = null;
 
     // Native ExoPlayer Engine
     private ExoPlayer exoPlayer;
-    private boolean isNativePlayerActive = false;
+    private volatile boolean isNativePlayerActive = false;
     private String currentMediaUri = "";
 
     private MediaSessionCompat mediaSession;
@@ -87,55 +166,35 @@ public class AuraAudioService extends Service {
     // Audio Focus & Phone Call State Management
     private boolean wasPlayingBeforeCall = false;
     private boolean isPausedByCall = false;
+    private int savedIndexBeforeCall = -1;
     private long savedPositionBeforeCall = -1L;
     private long callStartTimeMs = 0L;
     private AudioFocusRequest audioFocusRequest;
 
-    // Queue Transition State & Bounded Locks (Android Screen-Off Continuous Progression)
-    private boolean isQueueTransitioning = false;
-    private static final long QUEUE_TRANSITION_TIMEOUT_MS = 25_000L;
-    private final Runnable transitionTimeoutRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (isQueueTransitioning) {
-                Log.w(TAG, "Queue transition timed out after " + QUEUE_TRANSITION_TIMEOUT_MS + "ms without next track -> releasing transition locks");
-                isQueueTransitioning = false;
-                releaseLocks();
-            }
+    // Queue Low / Auto-Replenishment Signal
+    private boolean isReplenishRequested = false;
+
+    private void checkReplenishQueue(int currentIndex, int totalCount) {
+        int remaining = totalCount - (currentIndex + 1);
+        Log.d(TAG, "checkReplenishQueue: currentIndex=" + currentIndex + ", totalCount=" + totalCount + ", remaining=" + remaining);
+        if (remaining < 5 && !isReplenishRequested) {
+            isReplenishRequested = true;
+            Log.i(TAG, "Native queue low (" + remaining + " remaining < 5) -> dispatching needMoreTracks event to JS");
+            AuraMediaPlugin.dispatchNeedMoreTracks(remaining, totalCount, currentIndex);
         }
-    };
+    }
+
+    // Queue Transition State (Continuous Locks without 25s Timeout)
+    private boolean isQueueTransitioning = false;
 
     private void startQueueTransition() {
-        if (isQueueTransitioning) {
-            Log.d(TAG, "Queue transition already active -> ignoring duplicate start");
-            return;
-        }
-        Log.i(TAG, "Starting bounded queue transition window (" + QUEUE_TRANSITION_TIMEOUT_MS + "ms)");
+        Log.i(TAG, "Starting queue transition window (continuous locks)");
         isQueueTransitioning = true;
-        acquireTransitionLocks();
-        mainHandler.removeCallbacks(transitionTimeoutRunnable);
-        mainHandler.postDelayed(transitionTimeoutRunnable, QUEUE_TRANSITION_TIMEOUT_MS);
+        acquireLocks();
     }
 
     private void cancelQueueTransition() {
-        if (isQueueTransitioning) {
-            Log.d(TAG, "Cancelling queue transition window");
-            isQueueTransitioning = false;
-        }
-        mainHandler.removeCallbacks(transitionTimeoutRunnable);
-    }
-
-    private void acquireTransitionLocks() {
-        try {
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire(QUEUE_TRANSITION_TIMEOUT_MS + 5000);
-            }
-            if (wifiLock != null && !wifiLock.isHeld()) {
-                wifiLock.acquire();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Error acquiring transition locks", e);
-        }
+        isQueueTransitioning = false;
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -164,8 +223,12 @@ public class AuraAudioService extends Service {
         Log.i(TAG, "Audio focus lost transiently (call/ringtone). isPlaying=" + isPlaying + ", isNativePlayerActive=" + isNativePlayerActive);
 
         long currentPos = (isNativePlayerActive && exoPlayer != null) ? exoPlayer.getCurrentPosition() : currentPositionMs;
+        int currentIndex = (isNativePlayerActive && exoPlayer != null) ? exoPlayer.getCurrentMediaItemIndex() : -1;
         if (currentPos > 0) {
             savedPositionBeforeCall = currentPos;
+        }
+        if (currentIndex >= 0) {
+            savedIndexBeforeCall = currentIndex;
         }
 
         if (isPlaying) {
@@ -173,7 +236,7 @@ public class AuraAudioService extends Service {
             isPausedByCall = true;
             callStartTimeMs = System.currentTimeMillis();
 
-            Log.i(TAG, "Phone call active: auto-pausing music at " + savedPositionBeforeCall + "ms. Auto-resume queued for call completion.");
+            Log.i(TAG, "Phone call active: auto-pausing music at index " + savedIndexBeforeCall + ", position " + savedPositionBeforeCall + "ms. Auto-resume queued for call completion.");
 
             if (isNativePlayerActive && exoPlayer != null) {
                 exoPlayer.pause();
@@ -199,13 +262,16 @@ public class AuraAudioService extends Service {
 
         if (isPausedByCall && wasPlayingBeforeCall) {
             long callDurationMs = (callStartTimeMs > 0) ? (System.currentTimeMillis() - callStartTimeMs) : 0L;
-            Log.i(TAG, "Phone call ended (call duration: " + (callDurationMs / 1000) + "s) -> auto-resuming from exact position " + savedPositionBeforeCall + "ms");
+            Log.i(TAG, "Phone call ended (call duration: " + (callDurationMs / 1000) + "s) -> auto-resuming from index " + savedIndexBeforeCall + ", position " + savedPositionBeforeCall + "ms");
+
+            int targetIndex = savedIndexBeforeCall;
+            long targetPosition = savedPositionBeforeCall;
 
             isPausedByCall = false;
             wasPlayingBeforeCall = false;
             callStartTimeMs = 0L;
 
-            resumePlaybackAfterCall(savedPositionBeforeCall);
+            resumePlaybackAfterCall(targetIndex, targetPosition);
         } else {
             Log.i(TAG, "Audio focus gained, but user was paused before or during call -> preserving paused state");
             isPausedByCall = false;
@@ -214,6 +280,18 @@ public class AuraAudioService extends Service {
     }
 
     private void handlePermanentFocusLoss() {
+        if (audioManager != null) {
+            int mode = audioManager.getMode();
+            boolean isCallActive = (mode == AudioManager.MODE_IN_CALL ||
+                                    mode == AudioManager.MODE_RINGTONE ||
+                                    mode == AudioManager.MODE_IN_COMMUNICATION);
+            if (isCallActive) {
+                Log.i(TAG, "Permanent focus loss received during active phone call (mode=" + mode + ") -> treating as transient call pause with auto-resume queued.");
+                handleTransientFocusLoss();
+                return;
+            }
+        }
+
         Log.i(TAG, "Audio focus lost permanently (another media player took focus).");
         isPausedByCall = false;
         wasPlayingBeforeCall = false;
@@ -276,6 +354,10 @@ public class AuraAudioService extends Service {
     }
 
     private void resumePlaybackAfterCall(long targetPositionMs) {
+        resumePlaybackAfterCall(savedIndexBeforeCall, targetPositionMs);
+    }
+
+    private void resumePlaybackAfterCall(int targetIndex, long targetPositionMs) {
         if (!isNativePlayerActive || exoPlayer == null) {
             triggerMediaAction("call_resume", targetPositionMs > 0 ? (double) (targetPositionMs / 1000.0) : null);
             return;
@@ -286,25 +368,22 @@ public class AuraAudioService extends Service {
         requestAudioFocusInternal();
 
         int state = exoPlayer.getPlaybackState();
-        Log.i(TAG, "Resuming native ExoPlayer after call. Current state=" + state + ", targetPosition=" + targetPositionMs + "ms");
+        Log.i(TAG, "Resuming native ExoPlayer after call. Current state=" + state + ", targetIndex=" + targetIndex + ", targetPosition=" + targetPositionMs + "ms");
 
         try {
             if (state == Player.STATE_IDLE || exoPlayer.getPlayerError() != null) {
-                Log.w(TAG, "ExoPlayer idle/error after call -> re-preparing track at " + targetPositionMs + "ms");
-                if (currentMediaUri != null && !currentMediaUri.trim().isEmpty()) {
-                    String sanitized = sanitizeCapacitorUri(currentMediaUri);
-                    Uri mediaUri = sanitized.startsWith("/")
-                            ? Uri.parse("file://" + sanitized)
-                            : Uri.parse(sanitized);
-                    MediaItem mediaItem = MediaItem.fromUri(mediaUri);
-                    exoPlayer.setMediaItem(mediaItem, false);
-                }
-                if (targetPositionMs > 0) {
+                Log.w(TAG, "ExoPlayer idle/error after call -> restoring index " + targetIndex + " at " + targetPositionMs + "ms");
+                if (targetIndex >= 0 && targetIndex < exoPlayer.getMediaItemCount()) {
+                    exoPlayer.seekTo(targetIndex, targetPositionMs > 0 ? targetPositionMs : 0);
+                } else if (targetPositionMs > 0) {
                     exoPlayer.seekTo(targetPositionMs);
                 }
                 exoPlayer.prepare();
             } else {
-                if (targetPositionMs > 0) {
+                if (targetIndex >= 0 && targetIndex < exoPlayer.getMediaItemCount() && targetIndex != exoPlayer.getCurrentMediaItemIndex()) {
+                    Log.i(TAG, "Seeking to saved track index " + targetIndex + " at " + targetPositionMs + "ms");
+                    exoPlayer.seekTo(targetIndex, targetPositionMs > 0 ? targetPositionMs : 0);
+                } else if (targetPositionMs > 0) {
                     long current = exoPlayer.getCurrentPosition();
                     if (Math.abs(current - targetPositionMs) > 1000) {
                         Log.i(TAG, "Correcting position drift: " + current + "ms -> " + targetPositionMs + "ms");
@@ -405,6 +484,7 @@ public class AuraAudioService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        serviceInstance = this;
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
@@ -449,6 +529,48 @@ public class AuraAudioService extends Service {
 
             exoPlayer.addListener(new Player.Listener() {
                 @Override
+                public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+                    if (mediaItem == null || exoPlayer == null) return;
+
+                    int currentIndex = exoPlayer.getCurrentMediaItemIndex();
+                    int totalCount = exoPlayer.getMediaItemCount();
+                    Log.i(TAG, "onMediaItemTransition: index=" + currentIndex + "/" + totalCount + ", reason=" + reason);
+
+                    TrackItem track = (mediaItem.localConfiguration != null && mediaItem.localConfiguration.tag instanceof TrackItem)
+                            ? (TrackItem) mediaItem.localConfiguration.tag
+                            : null;
+
+                    if (track != null) {
+                        trackId = track.id;
+                        trackTitle = track.title;
+                        trackArtist = track.artist;
+                        trackAlbum = track.album;
+                        artworkUrl = track.artwork != null ? track.artwork : "";
+                        trackDurationMs = track.durationMs;
+                        currentMediaUri = track.uri;
+                    } else {
+                        trackId = mediaItem.mediaId != null ? mediaItem.mediaId : "";
+                        if (mediaItem.mediaMetadata.title != null) trackTitle = mediaItem.mediaMetadata.title.toString();
+                        if (mediaItem.mediaMetadata.artist != null) trackArtist = mediaItem.mediaMetadata.artist.toString();
+                        if (mediaItem.mediaMetadata.albumTitle != null) trackAlbum = mediaItem.mediaMetadata.albumTitle.toString();
+                        if (mediaItem.mediaMetadata.artworkUri != null) artworkUrl = mediaItem.mediaMetadata.artworkUri.toString();
+                    }
+
+                    currentPositionMs = 0;
+                    isPlaying = true;
+
+                    // Zero-latency UI updates on lock screen & notification (< 50ms)
+                    updatePlaybackStateCompat();
+                    loadArtworkAndPublishNotification();
+
+                    // Dispatch transition event to JS (with trackId and index)
+                    AuraMediaPlugin.dispatchTrackTransition(trackId, currentIndex, totalCount, reason);
+
+                    // Auto-replenish queue when remaining < 5
+                    checkReplenishQueue(currentIndex, totalCount);
+                }
+
+                @Override
                 public void onPlaybackStateChanged(int playbackState) {
                     if (playbackState == Player.STATE_READY) {
                         long dur = exoPlayer.getDuration();
@@ -458,11 +580,6 @@ public class AuraAudioService extends Service {
                         updatePlaybackStateCompat();
                         publishNotification();
                     } else if (playbackState == Player.STATE_ENDED) {
-                        if (isQueueTransitioning) {
-                            Log.d(TAG, "Player.STATE_ENDED ignored: queue transition already in progress");
-                            return;
-                        }
-
                         // GUARD 1: If paused by call or call interruption is active, STATE_ENDED is a connection drop, NOT end of song
                         if (isPausedByCall || wasPlayingBeforeCall) {
                             Log.w(TAG, "Player.STATE_ENDED ignored during phone call interruption");
@@ -477,12 +594,16 @@ public class AuraAudioService extends Service {
                             return;
                         }
 
-                        Log.i(TAG, "Track ended naturally (STATE_ENDED at " + curPos + "ms) -> starting queue transition window");
+                        Log.i(TAG, "ExoPlayer reached end of playlist queue");
                         isPlaying = false;
                         updatePlaybackStateCompat();
                         publishNotification();
-                        startQueueTransition();
-                        triggerMediaAction("next", null);
+                        releaseLocks();
+
+                        if (exoPlayer.getMediaItemCount() <= 1) {
+                            triggerMediaAction("next", null);
+                        }
+                        triggerMediaAction("queue_ended", null);
                     }
                 }
 
@@ -521,6 +642,13 @@ public class AuraAudioService extends Service {
                     if (isPausedByCall || wasPlayingBeforeCall || savedPositionBeforeCall > 0) {
                         Log.w(TAG, "ExoPlayer error encountered during call recovery -> notifying JS layer for stream reload");
                         triggerMediaAction("call_recovery_reload", (double) (savedPositionBeforeCall / 1000.0));
+                        return;
+                    }
+                    if (exoPlayer != null && exoPlayer.hasNextMediaItem()) {
+                        Log.w(TAG, "Auto-skipping errored track to preserve continuous playback");
+                        exoPlayer.seekToNextMediaItem();
+                        exoPlayer.prepare();
+                        exoPlayer.play();
                         return;
                     }
                     cancelQueueTransition();
@@ -636,17 +764,30 @@ public class AuraAudioService extends Service {
 
             @Override
             public void onSkipToNext() {
-                startQueueTransition();
-                triggerMediaAction("next", null);
+                wasPlayingBeforeCall = false;
+                isPausedByCall = false;
+                if (isNativePlayerActive && exoPlayer != null && exoPlayer.hasNextMediaItem()) {
+                    exoPlayer.seekToNextMediaItem();
+                } else {
+                    triggerMediaAction("next", null);
+                }
             }
 
             @Override
             public void onSkipToPrevious() {
-                if (isNativePlayerActive && exoPlayer != null && exoPlayer.getCurrentPosition() > 3000) {
-                    exoPlayer.seekTo(0);
-                    triggerMediaAction("seek", 0.0);
+                wasPlayingBeforeCall = false;
+                isPausedByCall = false;
+                if (isNativePlayerActive && exoPlayer != null) {
+                    if (exoPlayer.getCurrentPosition() > 3000) {
+                        exoPlayer.seekTo(0);
+                        triggerMediaAction("seek", 0.0);
+                    } else if (exoPlayer.hasPreviousMediaItem()) {
+                        exoPlayer.seekToPreviousMediaItem();
+                    } else {
+                        exoPlayer.seekTo(0);
+                        triggerMediaAction("seek", 0.0);
+                    }
                 } else {
-                    startQueueTransition();
                     triggerMediaAction("previous", null);
                 }
             }
@@ -711,15 +852,28 @@ public class AuraAudioService extends Service {
                 triggerMediaAction("pause", null);
                 break;
             case ACTION_NEXT:
-                startQueueTransition();
-                triggerMediaAction("next", null);
+                wasPlayingBeforeCall = false;
+                isPausedByCall = false;
+                if (isNativePlayerActive && exoPlayer != null && exoPlayer.hasNextMediaItem()) {
+                    exoPlayer.seekToNextMediaItem();
+                } else {
+                    triggerMediaAction("next", null);
+                }
                 break;
             case ACTION_PREV:
-                if (isNativePlayerActive && exoPlayer != null && exoPlayer.getCurrentPosition() > 3000) {
-                    exoPlayer.seekTo(0);
-                    triggerMediaAction("seek", 0.0);
+                wasPlayingBeforeCall = false;
+                isPausedByCall = false;
+                if (isNativePlayerActive && exoPlayer != null) {
+                    if (exoPlayer.getCurrentPosition() > 3000) {
+                        exoPlayer.seekTo(0);
+                        triggerMediaAction("seek", 0.0);
+                    } else if (exoPlayer.hasPreviousMediaItem()) {
+                        exoPlayer.seekToPreviousMediaItem();
+                    } else {
+                        exoPlayer.seekTo(0);
+                        triggerMediaAction("seek", 0.0);
+                    }
                 } else {
-                    startQueueTransition();
                     triggerMediaAction("previous", null);
                 }
                 break;
@@ -762,12 +916,38 @@ public class AuraAudioService extends Service {
             case ACTION_PLAY_NATIVE:
                 handlePlayNative(intent);
                 break;
+            case ACTION_SET_QUEUE:
+                List<TrackItem> queueToSet;
+                int sIndex;
+                long sPos;
+                boolean aPlay;
+                synchronized (QUEUE_LOCK) {
+                    queueToSet = pendingQueueList;
+                    pendingQueueList = null;
+                    sIndex = pendingStartIndex;
+                    sPos = pendingStartPositionMs;
+                    aPlay = pendingAutoPlay;
+                }
+                if (queueToSet != null) {
+                    setNativeQueue(queueToSet, sIndex, sPos, aPlay);
+                }
+                break;
+            case ACTION_APPEND_QUEUE:
+                List<TrackItem> queueToAppend;
+                synchronized (QUEUE_LOCK) {
+                    queueToAppend = new ArrayList<>(pendingAppendList);
+                    pendingAppendList.clear();
+                }
+                if (!queueToAppend.isEmpty()) {
+                    appendNativeQueue(queueToAppend);
+                }
+                break;
         }
 
         return START_STICKY;
     }
 
-    private String sanitizeCapacitorUri(String uri) {
+    public static String sanitizeCapacitorUriStatic(String uri) {
         if (uri == null) return "";
         if (uri.contains("/_capacitor_content_/")) {
             uri = "content://" + uri.substring(uri.indexOf("/_capacitor_content_/") + "/_capacitor_content_/".length());
@@ -789,12 +969,130 @@ public class AuraAudioService extends Service {
         return uri.trim();
     }
 
+    private String sanitizeCapacitorUri(String uri) {
+        return sanitizeCapacitorUriStatic(uri);
+    }
+
+    public void setNativeQueue(List<TrackItem> tracks, int startIndex, long startPositionMs, boolean autoPlay) {
+        if (tracks == null || tracks.isEmpty()) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> setNativeQueue(tracks, startIndex, startPositionMs, autoPlay));
+            return;
+        }
+        initExoPlayer();
+        cancelQueueTransition();
+        isReplenishRequested = false;
+        wasPlayingBeforeCall = false;
+        isPausedByCall = false;
+        savedPositionBeforeCall = -1L;
+        savedIndexBeforeCall = -1;
+
+        List<MediaItem> mediaItems = new ArrayList<>(tracks.size());
+        for (TrackItem track : tracks) {
+            mediaItems.add(track.toMediaItem());
+        }
+
+        int safeIndex = Math.max(0, Math.min(startIndex, mediaItems.size() - 1));
+        long safePosition = Math.max(0, startPositionMs);
+
+        TrackItem initialTrack = tracks.get(safeIndex);
+        this.trackId = initialTrack.id;
+        this.trackTitle = initialTrack.title;
+        this.trackArtist = initialTrack.artist;
+        this.trackAlbum = initialTrack.album;
+        this.artworkUrl = initialTrack.artwork != null ? initialTrack.artwork : "";
+        this.trackDurationMs = initialTrack.durationMs;
+        this.currentPositionMs = safePosition;
+        this.currentMediaUri = initialTrack.uri;
+
+        exoPlayer.setMediaItems(mediaItems, safeIndex, safePosition);
+        exoPlayer.prepare();
+
+        loadArtworkAndPublishNotification();
+
+        if (autoPlay) {
+            requestAudioFocusInternal();
+            exoPlayer.play();
+            isPlaying = true;
+            isNativePlayerActive = true;
+            acquireLocks();
+            startHeartbeat();
+            startCallStateMonitoring();
+            progressHandler.removeCallbacks(progressRunnable);
+            progressHandler.post(progressRunnable);
+            updatePlaybackStateCompat();
+        } else {
+            isPlaying = false;
+            isNativePlayerActive = true;
+            updatePlaybackStateCompat();
+        }
+        Log.i(TAG, "Loaded native queue with " + mediaItems.size() + " tracks. Starting at index " + safeIndex + " at " + safePosition + "ms");
+    }
+
+    public void appendNativeQueue(List<TrackItem> tracks) {
+        if (tracks == null || tracks.isEmpty()) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> appendNativeQueue(tracks));
+            return;
+        }
+        if (exoPlayer == null) return;
+        List<MediaItem> newMediaItems = new ArrayList<>(tracks.size());
+        for (TrackItem track : tracks) {
+            newMediaItems.add(track.toMediaItem());
+        }
+        exoPlayer.addMediaItems(newMediaItems);
+        isReplenishRequested = false;
+        Log.i(TAG, "Appended " + newMediaItems.size() + " items to native playlist. New total: " + exoPlayer.getMediaItemCount());
+    }
+
+    public int getCurrentMediaItemIndex() {
+        try {
+            return (exoPlayer != null) ? exoPlayer.getCurrentMediaItemIndex() : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    public int getMediaItemCount() {
+        try {
+            return (exoPlayer != null) ? exoPlayer.getMediaItemCount() : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    public long getCurrentPositionMs() {
+        try {
+            return (exoPlayer != null) ? exoPlayer.getCurrentPosition() : currentPositionMs;
+        } catch (Exception e) {
+            return currentPositionMs;
+        }
+    }
+
+    public long getDurationMs() {
+        try {
+            long dur = (exoPlayer != null) ? exoPlayer.getDuration() : 0;
+            return (dur > 0) ? dur : trackDurationMs;
+        } catch (Exception e) {
+            return trackDurationMs;
+        }
+    }
+
+    public boolean isPlayingAudio() {
+        return isPlaying;
+    }
+
+    public String getCurrentTrackId() {
+        return trackId;
+    }
+
     private void handlePlayNative(Intent intent) {
         cancelQueueTransition();
         initExoPlayer();
         wasPlayingBeforeCall = false;
         isPausedByCall = false;
         savedPositionBeforeCall = -1L;
+        savedIndexBeforeCall = -1;
 
         String newId = intent.getStringExtra("id");
         String newTitle = intent.getStringExtra("title");
@@ -1106,6 +1404,9 @@ public class AuraAudioService extends Service {
     @Override
     public void onDestroy() {
         cancelQueueTransition();
+        if (serviceInstance == this) {
+            serviceInstance = null;
+        }
         try {
             unregisterReceiver(noisyAudioReceiver);
         } catch (Exception ignored) {}
@@ -1130,6 +1431,15 @@ public class AuraAudioService extends Service {
         }
 
         super.onDestroy();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        Log.i(TAG, "onTaskRemoved: Activity swiped away. isPlaying=" + isPlaying);
+        if (!isPlaying) {
+            stopServiceInternal();
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
