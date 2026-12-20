@@ -360,9 +360,9 @@ export const HomeView: React.FC = () => {
 
   return (
     <div className="relative p-4 sm:p-8 space-y-8 max-w-7xl mx-auto select-none pb-28">
-      {/* Dynamic Ambient Stage Glows (Nocturne Audio Experience) */}
-      <div className="absolute -top-10 left-1/2 -translate-x-1/2 w-80 h-80 bg-[#9d4edd]/20 rounded-full blur-[110px] pointer-events-none -z-10" />
-      <div className="absolute top-48 right-4 w-64 h-64 bg-[#00f1fd]/15 rounded-full blur-[100px] pointer-events-none -z-10" />
+      {/* Dynamic Ambient Stage Glows (GPU-optimized 0ms radial gradient) */}
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_70%_40%_at_50%_0%,rgba(157,78,221,0.18),transparent)] pointer-events-none -z-10" />
+      <div className="absolute top-48 right-4 w-64 h-64 bg-[radial-gradient(circle,rgba(0,241,253,0.12)_0%,transparent_70%)] pointer-events-none -z-10" />
 
       {/* ========================================================================= */}
       {/* ZONE 1: Contextual Time Greeting & Stitch Filter Chips                     */}
@@ -624,7 +624,7 @@ export const HomeView: React.FC = () => {
                       )}
 
                       {/* Hi-Res Pill Badge */}
-                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[8px] font-extrabold bg-black/60 backdrop-blur-md text-[#00f1fd] border border-white/10">
+                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[8px] font-extrabold bg-black/85 text-[#00f1fd] border border-white/10">
                         320k
                       </span>
 
@@ -764,13 +764,13 @@ export const HomeView: React.FC = () => {
                     />
 
                     {isPlaylistPlaying && (
-                      <div className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/60 backdrop-blur-md flex items-center gap-1">
+                      <div className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/85 flex items-center gap-1">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#00f1fd] animate-pulse" />
                         <span className="text-[10px] font-bold text-[#00f1fd]">PLAYING</span>
                       </div>
                     )}
 
-                    <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded text-[8px] font-extrabold bg-black/60 backdrop-blur-md text-[#e0b6ff]">
+                    <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded text-[8px] font-extrabold bg-black/85 text-[#e0b6ff]">
                       320k HD
                     </span>
 
@@ -1022,7 +1022,7 @@ export const HomeView: React.FC = () => {
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                     />
 
-                    <span className="absolute top-2 left-2 px-2 py-0.5 text-[9px] font-black uppercase rounded-full bg-black/60 backdrop-blur-md text-white border border-white/10">
+                    <span className="absolute top-2 left-2 px-2 py-0.5 text-[9px] font-black uppercase rounded-full bg-black/85 text-white border border-white/10">
                       {station.frequency}
                     </span>
 

@@ -304,7 +304,7 @@ export const PlaylistsView: React.FC = () => {
         </div>
 
         {/* 2. SPOTIFY ACTION BAR (All 100% Functional!) */}
-        <div className="px-6 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-white/5 bg-black/20 backdrop-blur-md sticky top-0 z-20">
+        <div className="px-6 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-white/5 bg-[#0e1118] sticky top-0 z-20">
           <div className="flex items-center gap-4 sm:gap-6">
             {/* Big Round Play / Pause Button */}
             <button
@@ -387,7 +387,7 @@ export const PlaylistsView: React.FC = () => {
               {showOptionsMenu && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="absolute left-0 top-full mt-2 w-52 py-2 rounded-xl bg-neutral-900 border border-white/10 shadow-2xl backdrop-blur-xl z-50 text-xs text-neutral-300"
+                  className="absolute left-0 top-full mt-2 w-52 py-2 rounded-xl bg-neutral-900 border border-white/10 shadow-2xl z-50 text-xs text-neutral-300"
                 >
                   <button
                     onClick={handleAddAllToQueue}
@@ -615,7 +615,7 @@ export const PlaylistsView: React.FC = () => {
 
       {/* Create Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <div className="glass-panel w-full max-w-md p-6 rounded-2xl border border-white/10 shadow-2xl animate-in zoom-in-95 duration-150">
             <h3 className="text-lg font-bold text-white mb-4">Create New Playlist</h3>
             <form onSubmit={handleCreate} className="space-y-4">

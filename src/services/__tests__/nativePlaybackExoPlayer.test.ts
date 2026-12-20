@@ -20,6 +20,19 @@ vi.mock('@capacitor/core', () => {
     stopService: vi.fn().mockResolvedValue(undefined),
     minimizeApp: vi.fn().mockResolvedValue(undefined),
     scanDeviceAudio: vi.fn().mockResolvedValue({ total: 0, tracks: [] }),
+    setNativeQueue: vi.fn().mockResolvedValue({ success: true, count: 0 }),
+    appendNativeQueue: vi.fn().mockResolvedValue({ appendedCount: 0 }),
+    getNativePlaybackState: vi.fn().mockResolvedValue({
+      isPlaying: false,
+      currentIndex: 0,
+      currentTrackId: '',
+      position: 0,
+      duration: 0,
+      totalCount: 0
+    }),
+    requestBatteryOptimizationExemption: vi.fn().mockResolvedValue({ isIgnored: true, isIgnoring: true }),
+    requestIgnoreBatteryOptimizations: vi.fn().mockResolvedValue({ isIgnored: true, isIgnoring: true }),
+    isBatteryOptimizationIgnored: vi.fn().mockResolvedValue({ isIgnored: true, isIgnoring: true }),
     addListener: vi.fn(),
   };
 

@@ -59,12 +59,12 @@ BottomPlayerProgress.displayName = 'BottomPlayerProgress';
 const MobileBottomProgressBar: React.FC = React.memo(() => {
   const currentTime = usePlayerStore((s) => s.currentTime);
   const duration = usePlayerStore((s) => s.duration);
-  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const scale = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
   return (
     <div className="w-full h-[3px] bg-[#2a2931]/60 overflow-hidden shrink-0">
       <div
-        className="h-full bg-gradient-to-r from-[#00f1fd] via-[#9d4edd] to-[#e0b6ff] transition-all duration-300"
-        style={{ width: `${progressPercent}%` }}
+        className="w-full h-full bg-gradient-to-r from-[#00f1fd] via-[#9d4edd] to-[#e0b6ff] origin-left will-change-transform"
+        style={{ transform: `scaleX(${scale})` }}
       />
     </div>
   );

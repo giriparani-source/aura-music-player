@@ -56,7 +56,7 @@ const NowPlayingScrubber: React.FC = React.memo(() => {
       >
         <div className="w-full h-1.5 bg-[#2a2931] rounded-full overflow-hidden relative">
           <div
-            className="absolute left-0 top-0 h-full bg-gradient-to-r from-[#00f1fd] via-[#9d4edd] to-[#e0b6ff] rounded-full transition-all duration-150"
+            className="absolute left-0 top-0 h-full bg-gradient-to-r from-[#00f1fd] via-[#9d4edd] to-[#e0b6ff] rounded-full will-change-[width]"
             style={{ width: `${progressPercent}%` }}
           />
         </div>
@@ -218,7 +218,7 @@ export const NowPlayingModal: React.FC = () => {
           <div className="w-full md:w-auto md:flex-1 min-w-0 overflow-x-auto no-scrollbar flex items-center justify-start md:justify-center order-last md:order-none">
             <div
               ref={tabContainerRef}
-              className="flex items-center gap-1 p-1 rounded-full bg-[#1c1b22]/90 border border-white/[0.08] backdrop-blur-md overflow-x-auto no-scrollbar whitespace-nowrap flex-nowrap shrink-0 max-w-full touch-pan-x"
+              className="flex items-center gap-1 p-1 rounded-full bg-[#1c1b22] border border-white/[0.08] overflow-x-auto no-scrollbar whitespace-nowrap flex-nowrap shrink-0 max-w-full touch-pan-x"
             >
               {tabs.map((tab) => {
                 const isActive = activeModalTab === tab.id;
@@ -306,7 +306,7 @@ export const NowPlayingModal: React.FC = () => {
                   <div className="absolute inset-0 bg-gradient-to-t from-[#0e0d14]/70 via-transparent to-white/5 pointer-events-none" />
                 </div>
                 {/* Tactile Vinyl Floating Edge Indicator */}
-                <div className="absolute -bottom-2 right-4 px-2.5 py-1 rounded-full bg-[#201f26]/95 backdrop-blur-md shadow-md flex items-center gap-1.5 border border-white/[0.08]">
+                <div className="absolute -bottom-2 right-4 px-2.5 py-1 rounded-full bg-[#201f26] shadow-md flex items-center gap-1.5 border border-white/[0.08]">
                   <span className="w-1.5 h-1.5 rounded-full bg-[#00f1fd] animate-ping" />
                   <span className="text-[10px] text-[#00f1fd] tracking-wider font-extrabold uppercase">
                     {spatialPreset !== 'off' ? `ATMOS ${spatialPreset}` : 'STUDIO 320K'}
@@ -315,7 +315,7 @@ export const NowPlayingModal: React.FC = () => {
               </div>
 
               {/* Hi-Res Audio Spec Badge */}
-              <div className="mt-4 flex items-center gap-2 px-3 py-1 rounded-full bg-[#2a2931]/70 backdrop-blur-sm border border-white/[0.06]">
+              <div className="mt-4 flex items-center gap-2 px-3 py-1 rounded-full bg-[#2a2931] border border-white/[0.06]">
                 <span className="w-2 h-2 rounded-full bg-[#00f1fd] shadow-[0_0_6px_#00f1fd]" />
                 <span className="text-[11px] text-[#d0c2d5] font-medium tracking-wide">
                   {currentSong.isLiveRadio ? 'Direct FM Feed' : (currentSong.format || 'AAC 320kbps')}

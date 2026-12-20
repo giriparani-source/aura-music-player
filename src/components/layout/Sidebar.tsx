@@ -31,7 +31,7 @@ export const Sidebar: React.FC = () => {
   const userPlaylists = playlists.filter((p) => !p.isSmart);
 
   return (
-    <aside className="hidden md:flex flex-col w-64 h-full bg-[#12101b]/95 backdrop-blur-2xl border-r border-white/[0.06] select-none shrink-0 p-4 shadow-2xl">
+    <aside className="hidden md:flex flex-col w-64 h-full bg-[#12101b] border-r border-white/[0.06] select-none shrink-0 p-4 shadow-2xl">
       {/* Brand logo & Nocturne Emblem */}
       <div className="flex items-center gap-3 px-3 py-2 mb-6">
         <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#9d4edd] to-[#00f1fd] p-0.5 shadow-[0_0_20px_rgba(157,78,221,0.35)] shrink-0">

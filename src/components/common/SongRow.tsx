@@ -432,7 +432,7 @@ const SongRowComponent: React.FC<SongRowProps> = ({
             {showDropdown && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 top-full mt-1 w-44 py-1.5 rounded-2xl bg-[#1c1b22] border border-white/[0.08] shadow-2xl backdrop-blur-xl z-50 text-xs text-[#d0c2d5]"
+                className="absolute right-0 top-full mt-1 w-44 py-1.5 rounded-2xl bg-[#1c1b22] border border-white/[0.08] shadow-2xl z-50 text-xs text-[#d0c2d5]"
               >
                 <button
                   onClick={() => {

@@ -185,12 +185,12 @@ export const RadioView: React.FC = () => {
                 />
 
                 {/* Dial Frequency Badge */}
-                <span className="absolute top-2.5 left-2.5 px-2 py-0.5 text-[9px] font-black uppercase rounded-lg bg-black/75 backdrop-blur-md text-white border border-white/15 shadow">
+                <span className="absolute top-2.5 left-2.5 px-2 py-0.5 text-[9px] font-black uppercase rounded-lg bg-black/85 text-white border border-white/15 shadow">
                   {station.frequency}
                 </span>
 
                 {/* Bitrate Badge */}
-                <span className="absolute top-2.5 right-2.5 px-2 py-0.5 text-[9px] font-black uppercase rounded-lg bg-indigo-950/80 backdrop-blur-md text-indigo-300 border border-indigo-500/30 shadow">
+                <span className="absolute top-2.5 right-2.5 px-2 py-0.5 text-[9px] font-black uppercase rounded-lg bg-indigo-950/90 text-indigo-300 border border-indigo-500/30 shadow">
                   {station.bitrate}k
                 </span>
 
@@ -212,7 +212,7 @@ export const RadioView: React.FC = () => {
 
                 {/* Animated Waveform when playing */}
                 {isThisPlaying && (
-                  <div className="absolute bottom-3 left-3 flex items-end gap-1 h-5 px-2 py-1 rounded-lg bg-black/80 backdrop-blur-md border border-white/10">
+                  <div className="absolute bottom-3 left-3 flex items-end gap-1 h-5 px-2 py-1 rounded-lg bg-black/90 border border-white/10">
                     <span className="w-1 bg-rose-400 rounded-full animate-[bounce_0.8s_infinite] h-3" />
                     <span className="w-1 bg-rose-400 rounded-full animate-[bounce_1.1s_infinite] h-4" />
                     <span className="w-1 bg-rose-400 rounded-full animate-[bounce_0.6s_infinite] h-2.5" />

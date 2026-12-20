@@ -704,7 +704,7 @@ export const SearchView: React.FC = () => {
                   className={`group relative h-36 rounded-2xl overflow-hidden p-4 flex flex-col justify-between cursor-pointer active:scale-98 transition-all shadow-md bg-gradient-to-br ${vibe.gradient} border border-white/[0.08]`}
                 >
                   <div className="relative z-10">
-                    <span className={`px-2 py-0.5 rounded-full bg-black/40 backdrop-blur-md text-[10px] font-bold uppercase tracking-wider inline-block mb-1.5 ${vibe.badgeColor}`}>
+                    <span className={`px-2 py-0.5 rounded-full bg-black/60 text-[10px] font-bold uppercase tracking-wider inline-block mb-1.5 ${vibe.badgeColor}`}>
                       {vibe.badge}
                     </span>
                     <h3 className="text-sm sm:text-base font-extrabold text-white leading-tight">

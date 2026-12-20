@@ -184,7 +184,7 @@ export const SettingsView: React.FC = () => {
       />
 
       {/* Section 0: Display Language / மொழி */}
-      <div className="glass-panel p-6 rounded-3xl space-y-5 border border-indigo-500/20 bg-[#0e1118]/80 backdrop-blur-xl">
+      <div className="glass-panel p-6 rounded-3xl space-y-5 border border-indigo-500/20 bg-[#0e1118]">
         <div className="flex items-center gap-3 border-b border-white/5 pb-4">
           <Languages size={20} className="text-indigo-400" />
           <div>
@@ -227,7 +227,7 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Section 0.5: Multi-User Profiles & Security */}
-      <div className="glass-panel p-6 rounded-3xl space-y-5 border border-indigo-500/20 bg-[#0e1118]/80 backdrop-blur-xl">
+      <div className="glass-panel p-6 rounded-3xl space-y-5 border border-indigo-500/20 bg-[#0e1118]">
         <div className="flex items-center justify-between border-b border-white/5 pb-4">
           <div className="flex items-center gap-3">
             <Users size={20} className="text-indigo-400" />
@@ -663,7 +663,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Reset Confirmation Modal */}
       {isResetConfirmOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <div className="glass-panel p-6 rounded-3xl max-w-md w-full border border-white/10 space-y-4 shadow-2xl animate-fade-in">
             <div className="flex items-center gap-3 text-rose-400">
               <div className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-500/20">

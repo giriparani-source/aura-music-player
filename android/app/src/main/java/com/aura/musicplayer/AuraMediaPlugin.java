@@ -1,7 +1,11 @@
 package com.aura.musicplayer;
 
+import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
 
@@ -22,6 +26,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 @CapacitorPlugin(name = "AuraMedia")
 public class AuraMediaPlugin extends Plugin {
@@ -224,6 +230,28 @@ public class AuraMediaPlugin extends Plugin {
         }
     }
 
+    public static void dispatchTrackTransition(String id, int index, int totalCount, int reason) {
+        if (instance != null) {
+            JSObject data = new JSObject();
+            data.put("id", id);
+            data.put("trackId", id);
+            data.put("index", index);
+            data.put("totalCount", totalCount);
+            data.put("reason", reason);
+            instance.notifyListeners("trackTransition", data);
+        }
+    }
+
+    public static void dispatchNeedMoreTracks(int remaining, int totalCount, int currentIndex) {
+        if (instance != null) {
+            JSObject data = new JSObject();
+            data.put("remaining", remaining);
+            data.put("totalCount", totalCount);
+            data.put("currentIndex", currentIndex);
+            instance.notifyListeners("needMoreTracks", data);
+        }
+    }
+
     @PluginMethod
     public void getOfflineServerPort(PluginCall call) {
         if (localServerPort <= 0) {
@@ -246,6 +274,189 @@ public class AuraMediaPlugin extends Plugin {
         ret.put("saved", exists);
         ret.put("filePath", exists ? file.getAbsolutePath() : "");
         ret.put("uri", exists ? "file://" + file.getAbsolutePath() : "");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setNativeQueue(PluginCall call) {
+        JSArray tracksArray = call.getArray("items");
+        if (tracksArray == null) {
+            tracksArray = call.getArray("tracks");
+        }
+        if (tracksArray == null || tracksArray.length() == 0) {
+            call.reject("Tracks array is empty");
+            return;
+        }
+
+        int startIndex = call.getInt("startIndex", 0);
+        Double positionSec = call.getDouble("position", 0.0);
+        long positionMs = positionSec != null ? (long) (positionSec * 1000) : 0L;
+        boolean autoPlay = call.getBoolean("autoPlay", true);
+
+        List<AuraAudioService.TrackItem> tracks = new ArrayList<>(tracksArray.length());
+        for (int i = 0; i < tracksArray.length(); i++) {
+            try {
+                org.json.JSONObject obj = tracksArray.getJSONObject(i);
+                tracks.add(AuraAudioService.TrackItem.fromJson(obj));
+            } catch (Exception e) {
+                Log.w(TAG, "Error parsing track at index " + i, e);
+            }
+        }
+
+        AuraAudioService service = AuraAudioService.getInstance();
+        if (service != null) {
+            service.setNativeQueue(tracks, startIndex, positionMs, autoPlay);
+        } else {
+            AuraAudioService.setPendingQueue(tracks, startIndex, positionMs, autoPlay);
+            Intent intent = new Intent(getContext(), AuraAudioService.class);
+            intent.setAction(AuraAudioService.ACTION_SET_QUEUE);
+            try {
+                ContextCompat.startForegroundService(getContext(), intent);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed startForegroundService for setNativeQueue: " + e.getMessage());
+                getContext().startService(intent);
+            }
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("success", true);
+        ret.put("count", tracks.size());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void appendNativeQueue(PluginCall call) {
+        JSArray tracksArray = call.getArray("items");
+        if (tracksArray == null) {
+            tracksArray = call.getArray("tracks");
+        }
+        if (tracksArray == null || tracksArray.length() == 0) {
+            JSObject ret = new JSObject();
+            ret.put("appendedCount", 0);
+            call.resolve(ret);
+            return;
+        }
+
+        List<AuraAudioService.TrackItem> tracks = new ArrayList<>(tracksArray.length());
+        for (int i = 0; i < tracksArray.length(); i++) {
+            try {
+                org.json.JSONObject obj = tracksArray.getJSONObject(i);
+                tracks.add(AuraAudioService.TrackItem.fromJson(obj));
+            } catch (Exception e) {
+                Log.w(TAG, "Error parsing append track at index " + i, e);
+            }
+        }
+
+        AuraAudioService service = AuraAudioService.getInstance();
+        if (service != null) {
+            service.appendNativeQueue(tracks);
+        } else {
+            AuraAudioService.appendPendingQueue(tracks);
+            Intent intent = new Intent(getContext(), AuraAudioService.class);
+            intent.setAction(AuraAudioService.ACTION_APPEND_QUEUE);
+            try {
+                getContext().startService(intent);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed startService for appendNativeQueue: " + e.getMessage());
+            }
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("appendedCount", tracks.size());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getNativePlaybackState(PluginCall call) {
+        AuraAudioService service = AuraAudioService.getInstance();
+        JSObject ret = new JSObject();
+        if (service != null) {
+            ret.put("isPlaying", service.isPlayingAudio());
+            ret.put("currentIndex", service.getCurrentMediaItemIndex());
+            ret.put("currentTrackId", service.getCurrentTrackId());
+            ret.put("position", (double) service.getCurrentPositionMs() / 1000.0);
+            ret.put("duration", (double) service.getDurationMs() / 1000.0);
+            ret.put("totalCount", service.getMediaItemCount());
+        } else {
+            ret.put("isPlaying", false);
+            ret.put("currentIndex", 0);
+            ret.put("currentTrackId", "");
+            ret.put("position", 0.0);
+            ret.put("duration", 0.0);
+            ret.put("totalCount", 0);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestIgnoreBatteryOptimizations(PluginCall call) {
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            String packageName = ctx.getPackageName();
+            boolean isIgnoring = pm != null && pm.isIgnoringBatteryOptimizations(packageName);
+
+            if (isIgnoring) {
+                JSObject ret = new JSObject();
+                ret.put("isIgnored", true);
+                ret.put("isIgnoring", true);
+                ret.put("requested", false);
+                call.resolve(ret);
+                return;
+            }
+
+            try {
+                Intent intent = new Intent();
+                intent.setAction(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + packageName));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+
+                JSObject ret = new JSObject();
+                ret.put("isIgnored", false);
+                ret.put("isIgnoring", false);
+                ret.put("requested", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fallback);
+                    JSObject ret = new JSObject();
+                    ret.put("isIgnored", false);
+                    ret.put("isIgnoring", false);
+                    ret.put("requested", true);
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    call.reject("Failed to open battery optimization settings: " + ex.getMessage(), ex);
+                }
+            }
+        } else {
+            JSObject ret = new JSObject();
+            ret.put("isIgnored", true);
+            ret.put("isIgnoring", true);
+            ret.put("requested", false);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void requestBatteryOptimizationExemption(PluginCall call) {
+        requestIgnoreBatteryOptimizations(call);
+    }
+
+    @PluginMethod
+    public void isBatteryOptimizationIgnored(PluginCall call) {
+        Context ctx = getContext();
+        boolean isIgnoring = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            String packageName = ctx.getPackageName();
+            isIgnoring = pm != null && pm.isIgnoringBatteryOptimizations(packageName);
+        }
+        JSObject ret = new JSObject();
+        ret.put("isIgnored", isIgnoring);
+        ret.put("isIgnoring", isIgnoring);
         call.resolve(ret);
     }
 

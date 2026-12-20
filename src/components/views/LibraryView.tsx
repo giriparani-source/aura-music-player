@@ -331,7 +331,7 @@ export const LibraryView: React.FC = () => {
               className="p-4 rounded-2xl bg-gradient-to-br from-[#9d4edd] via-[#8433c4] to-[#242036] text-white flex flex-col justify-between shadow-xl cursor-pointer hover:scale-[1.02] transition-all relative overflow-hidden group border border-white/10"
             >
               <div className="flex items-start justify-between relative z-10 mb-4">
-                <div className="w-12 h-12 rounded-xl bg-white/15 backdrop-blur-md flex items-center justify-center shadow-md">
+                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shadow-md">
                   <Heart size={24} className="fill-white text-white" />
                 </div>
                 <span className="px-2 py-0.5 rounded-full bg-black/40 text-[#00f1fd] text-[9px] font-bold">
@@ -615,7 +615,7 @@ export const LibraryView: React.FC = () => {
                             e.stopPropagation();
                             toggleFavorite(song.id);
                           }}
-                          className={`absolute top-2 left-2 p-1.5 rounded-full backdrop-blur-md transition-all z-10 ${
+                          className={`absolute top-2 left-2 p-1.5 rounded-full bg-black/60 transition-all z-10 ${
                             song.isFavorite
                               ? 'bg-black/50 text-rose-500 opacity-100'
                               : 'bg-black/40 text-white/70 opacity-0 group-hover:opacity-100 hover:text-white hover:scale-110'
@@ -627,7 +627,7 @@ export const LibraryView: React.FC = () => {
                       )}
 
                       <div
-                        className={`absolute inset-0 bg-black/40 backdrop-blur-[1px] flex items-center justify-center transition-opacity z-10 ${
+                        className={`absolute inset-0 bg-black/50 flex items-center justify-center transition-opacity z-10 ${
                           isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                         }`}
                       >
@@ -965,7 +965,7 @@ export const LibraryView: React.FC = () => {
           )}
 
           {isClearConfirmOpen && (
-            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
               <div className="bg-[#1c1b22] border border-white/[0.08] rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
                 <div className="flex items-center gap-3">
                   <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">

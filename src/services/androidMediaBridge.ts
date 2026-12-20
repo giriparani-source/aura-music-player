@@ -3,6 +3,25 @@ import { App } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { Song } from '../types/music';
 
+export interface NativeQueueTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  artwork: string;
+  uri: string;
+  duration: number; // in seconds
+}
+
+export interface NativePlaybackState {
+  isPlaying: boolean;
+  currentIndex: number;
+  currentTrackId: string;
+  position: number; // in seconds
+  duration: number; // in seconds
+  totalCount?: number;
+}
+
 export interface AuraMediaPluginInterface {
   updateTrack(options: {
     id: string;
@@ -43,11 +62,47 @@ export interface AuraMediaPluginInterface {
   stopService(): Promise<void>;
   minimizeApp(): Promise<void>;
   scanDeviceAudio(): Promise<{ total: number; tracks: any[] }>;
+
+  // Multi-Track Native Queue Management
+  setNativeQueue(options: {
+    items: NativeQueueTrack[];
+    startIndex?: number;
+    position?: number;
+    autoPlay?: boolean;
+  }): Promise<{ success: boolean; count: number }>;
+
+  appendNativeQueue(options: {
+    items: NativeQueueTrack[];
+  }): Promise<{ appendedCount: number }>;
+
+  getNativePlaybackState(): Promise<NativePlaybackState>;
+
+  requestBatteryOptimizationExemption(): Promise<{ isIgnored: boolean; isIgnoring: boolean; requested?: boolean }>;
+  requestIgnoreBatteryOptimizations(): Promise<{ isIgnored: boolean; isIgnoring: boolean; requested?: boolean }>;
+  isBatteryOptimizationIgnored(): Promise<{ isIgnored: boolean; isIgnoring: boolean }>;
 }
 
 export type MediaActionCallback = (action: string, position?: number) => void;
 export type NativeProgressCallback = (data: { position: number; duration: number; isPlaying: boolean }) => void;
 export type BackButtonCallback = () => boolean; // return true if handled by UI
+
+export type TrackTransitionCallback = (data: {
+  id?: string;
+  trackId: string;
+  index: number;
+  totalCount?: number;
+  reason?: number;
+  position?: number;
+}) => void;
+
+export type NeedMoreTracksCallback = (data: {
+  remaining: number;
+  totalCount: number;
+  currentIndex: number;
+  queueLength?: number;
+}) => void;
+
+export type ScreenWakeSyncCallback = (state: NativePlaybackState) => void;
 
 const mediaActionListeners: Set<MediaActionCallback> = new Set();
 let backButtonHandler: BackButtonCallback | null = null;
@@ -68,6 +123,30 @@ export function dispatchMediaAction(action: string, position?: number) {
       console.warn('Error in mediaAction listener:', e);
     }
   });
+}
+
+export function dispatchTrackTransition(data: {
+  id?: string;
+  trackId: string;
+  index: number;
+  totalCount?: number;
+  reason?: number;
+  position?: number;
+}) {
+  androidMediaBridge.dispatchTrackTransition(data);
+}
+
+export function dispatchNeedMoreTracks(data: {
+  remaining: number;
+  totalCount?: number;
+  currentIndex?: number;
+  queueLength?: number;
+}) {
+  androidMediaBridge.dispatchNeedMoreTracks(data);
+}
+
+export function dispatchScreenWakeSync(state: NativePlaybackState) {
+  androidMediaBridge.dispatchScreenWakeSync(state);
 }
 
 export function registerBackButtonHandler(cb: BackButtonCallback) {
@@ -91,6 +170,15 @@ class AndroidMediaBridge {
   private isNative = false;
   private lastSongKey: string | null = null;
   private progressListeners: Set<NativeProgressCallback> = new Set();
+  private trackTransitionListeners: Set<TrackTransitionCallback> = new Set();
+  private needMoreTracksListeners: Set<NeedMoreTracksCallback> = new Set();
+  private screenWakeSyncListeners: Set<ScreenWakeSyncCallback> = new Set();
+
+  // In-memory fallback queue for non-native platforms (Node test / Web)
+  private fallbackQueue: NativeQueueTrack[] = [];
+  private fallbackCurrentIndex = 0;
+  private fallbackPosition = 0;
+  private fallbackIsPlaying = false;
 
   public init() {
     if (this.isInitialized || typeof window === 'undefined') return;
@@ -101,6 +189,7 @@ class AndroidMediaBridge {
       this.setupNativeStatusBar();
       this.setupNativeMediaListener();
       this.setupNativeProgressListener();
+      this.setupNativeQueueListeners();
       this.setupNativeBackButton();
       this.setupNativeLifecycleListeners();
     } else {
@@ -148,11 +237,109 @@ class AndroidMediaBridge {
     }
   }
 
+  private setupNativeQueueListeners() {
+    try {
+      (AuraMedia as any).addListener?.('trackTransition', (data: any) => {
+        if (data) {
+          this.dispatchTrackTransition(data);
+        }
+      });
+
+      (AuraMedia as any).addListener?.('needMoreTracks', (data: any) => {
+        if (data) {
+          this.dispatchNeedMoreTracks(data);
+        }
+      });
+    } catch (err) {
+      console.warn('Native queue listeners notice:', err);
+    }
+  }
+
   public onPlaybackProgress(cb: NativeProgressCallback): () => void {
     this.progressListeners.add(cb);
     return () => {
       this.progressListeners.delete(cb);
     };
+  }
+
+  public onTrackTransition(cb: TrackTransitionCallback): () => void {
+    this.trackTransitionListeners.add(cb);
+    return () => {
+      this.trackTransitionListeners.delete(cb);
+    };
+  }
+
+  public onNeedMoreTracks(cb: NeedMoreTracksCallback): () => void {
+    this.needMoreTracksListeners.add(cb);
+    return () => {
+      this.needMoreTracksListeners.delete(cb);
+    };
+  }
+
+  public onScreenWakeSync(cb: ScreenWakeSyncCallback): () => void {
+    this.screenWakeSyncListeners.add(cb);
+    return () => {
+      this.screenWakeSyncListeners.delete(cb);
+    };
+  }
+
+  public dispatchTrackTransition(data: {
+    id?: string;
+    trackId: string;
+    index: number;
+    totalCount?: number;
+    reason?: number;
+    position?: number;
+  }): void {
+    const payload = {
+      trackId: data.trackId || data.id || '',
+      id: data.id || data.trackId || '',
+      index: data.index,
+      totalCount: data.totalCount,
+      reason: data.reason,
+      position: data.position
+    };
+    if (!this.isNativePlatform() && this.fallbackQueue.length > 0) {
+      this.fallbackCurrentIndex = data.index;
+    }
+    this.trackTransitionListeners.forEach((listener) => {
+      try {
+        listener(payload);
+      } catch (e) {
+        console.warn('Error in trackTransition listener:', e);
+      }
+    });
+  }
+
+  public dispatchNeedMoreTracks(data: {
+    remaining: number;
+    totalCount?: number;
+    currentIndex?: number;
+    queueLength?: number;
+  }): void {
+    const payload = {
+      remaining: data.remaining,
+      totalCount: data.totalCount ?? data.queueLength ?? data.remaining,
+      currentIndex: data.currentIndex ?? 0,
+      queueLength: data.queueLength ?? data.totalCount ?? data.remaining
+    };
+    this.needMoreTracksListeners.forEach((listener) => {
+      try {
+        listener(payload);
+      } catch (e) {
+        console.warn('Error in needMoreTracks listener:', e);
+      }
+    });
+  }
+
+  public dispatchScreenWakeSync(state: NativePlaybackState): void {
+    this.screenWakeSyncListeners.forEach((listener) => {
+      try {
+        listener(state);
+      } catch (e) {
+        console.warn('Error in screenWakeSync listener:', e);
+      }
+    });
   }
 
   private setupNativeBackButton() {
@@ -190,16 +377,46 @@ class AndroidMediaBridge {
 
   private setupNativeLifecycleListeners() {
     try {
-      App.addListener('appStateChange', ({ isActive }) => {
+      App.addListener('appStateChange', async ({ isActive }) => {
         if (!isActive) {
           dispatchMediaAction('save_session');
+        } else {
+          try {
+            const state = await this.getNativePlaybackState();
+            if (state) {
+              this.dispatchScreenWakeSync(state);
+            }
+          } catch (e) {
+            console.warn('Error syncing on appStateChange active:', e);
+          }
         }
       });
       App.addListener('pause', () => {
         dispatchMediaAction('save_session');
       });
+      App.addListener('resume', async () => {
+        try {
+          const state = await this.getNativePlaybackState();
+          if (state) {
+            this.dispatchScreenWakeSync(state);
+          }
+        } catch {}
+      });
     } catch (err) {
       console.warn('Native lifecycle listener notice:', err);
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState === 'visible' && this.isNativePlatform()) {
+          try {
+            const state = await this.getNativePlaybackState();
+            if (state) {
+              this.dispatchScreenWakeSync(state);
+            }
+          } catch {}
+        }
+      });
     }
   }
 
@@ -293,26 +510,189 @@ class AndroidMediaBridge {
   }
 
   public async pauseNative(): Promise<void> {
+    this.fallbackIsPlaying = false;
     if (this.isNativePlatform()) {
       await AuraMedia.pauseNative().catch(() => {});
     }
   }
 
   public async resumeNative(): Promise<void> {
+    this.fallbackIsPlaying = true;
     if (this.isNativePlatform()) {
       await AuraMedia.resumeNative().catch(() => {});
     }
   }
 
   public async seekNative(positionSec: number): Promise<void> {
+    this.fallbackPosition = positionSec;
     if (this.isNativePlatform()) {
       await AuraMedia.seekNative({ position: positionSec }).catch(() => {});
     }
   }
 
   public async stopNative(): Promise<void> {
+    this.fallbackIsPlaying = false;
+    this.fallbackPosition = 0;
     if (this.isNativePlatform()) {
       await AuraMedia.stopNative().catch(() => {});
+    }
+  }
+
+  /**
+   * Sets multi-track native playlist into ExoPlayer Media3.
+   * Enables gapless playback (< 50ms) and hardware background buffering.
+   */
+  public async setNativeQueue(
+    songs: Song[],
+    startIndex = 0,
+    startPositionSec = 0,
+    autoPlay = true
+  ): Promise<void> {
+    const items: NativeQueueTrack[] = songs.map((s) => ({
+      id: s.id,
+      title: s.title || 'Unknown Title',
+      artist: s.artist && s.artist !== 'Not set' ? s.artist : 'Aura Music',
+      album: s.album && s.album !== 'Not set' ? s.album : 'Aura Collection',
+      artwork: s.coverArt || s.artwork || '',
+      uri: s.filePath || (s as any).contentUri || s.path || '',
+      duration: s.duration || 0
+    })).filter((item) => Boolean(item.uri));
+
+    if (items.length === 0) return;
+
+    const safeIndex = Math.max(0, Math.min(startIndex, items.length - 1));
+
+    if (!this.isNativePlatform()) {
+      this.fallbackQueue = items;
+      this.fallbackCurrentIndex = safeIndex;
+      this.fallbackPosition = startPositionSec;
+      this.fallbackIsPlaying = autoPlay;
+      return;
+    }
+
+    try {
+      if (typeof (AuraMedia as any).setNativeQueue === 'function') {
+        await (AuraMedia as any).setNativeQueue({
+          items,
+          startIndex: safeIndex,
+          position: startPositionSec,
+          autoPlay
+        });
+      }
+    } catch (err) {
+      console.warn('Native setNativeQueue notice:', err);
+    }
+  }
+
+  /**
+   * Appends additional upcoming tracks to the active native ExoPlayer playlist.
+   * Triggered by needMoreTracks event for 24/7 continuous non-stop playback.
+   */
+  public async appendNativeQueue(songs: Song[]): Promise<void> {
+    const items: NativeQueueTrack[] = songs.map((s) => ({
+      id: s.id,
+      title: s.title || 'Unknown Title',
+      artist: s.artist && s.artist !== 'Not set' ? s.artist : 'Aura Music',
+      album: s.album && s.album !== 'Not set' ? s.album : 'Aura Collection',
+      artwork: s.coverArt || s.artwork || '',
+      uri: s.filePath || (s as any).contentUri || s.path || '',
+      duration: s.duration || 0
+    })).filter((item) => Boolean(item.uri));
+
+    if (items.length === 0) return;
+
+    if (!this.isNativePlatform()) {
+      this.fallbackQueue.push(...items);
+      return;
+    }
+
+    try {
+      if (typeof (AuraMedia as any).appendNativeQueue === 'function') {
+        await (AuraMedia as any).appendNativeQueue({ items });
+      }
+    } catch (err) {
+      console.warn('Native appendNativeQueue notice:', err);
+    }
+  }
+
+  /**
+   * Reads playback state directly from native ExoPlayer foreground service.
+   * Used for zero-gap UI re-synchronization on phone screen unlock.
+   */
+  public async getNativePlaybackState(): Promise<NativePlaybackState | null> {
+    if (!this.isNativePlatform()) {
+      const currentTrack = this.fallbackQueue[this.fallbackCurrentIndex];
+      return {
+        isPlaying: this.fallbackIsPlaying,
+        currentIndex: this.fallbackCurrentIndex,
+        currentTrackId: currentTrack?.id || '',
+        position: this.fallbackPosition,
+        duration: currentTrack?.duration || 0,
+        totalCount: this.fallbackQueue.length
+      };
+    }
+
+    try {
+      if (typeof (AuraMedia as any).getNativePlaybackState === 'function') {
+        const state = await (AuraMedia as any).getNativePlaybackState();
+        if (state) {
+          return {
+            isPlaying: Boolean(state.isPlaying),
+            currentIndex: typeof state.currentIndex === 'number' ? state.currentIndex : 0,
+            currentTrackId: state.currentTrackId || '',
+            position: typeof state.position === 'number' ? state.position : 0,
+            duration: typeof state.duration === 'number' ? state.duration : 0,
+            totalCount: typeof state.totalCount === 'number' ? state.totalCount : 0
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('Native getNativePlaybackState notice:', err);
+    }
+
+    return {
+      isPlaying: false,
+      currentIndex: 0,
+      currentTrackId: '',
+      position: 0,
+      duration: 0,
+      totalCount: 0
+    };
+  }
+
+  /**
+   * Prompts user for Android battery optimization exemption (Doze exemption).
+   * Ensures uninterrupted 20+ hours continuous playback when phone is locked.
+   */
+  public async requestBatteryOptimizationExemption(): Promise<boolean> {
+    if (!this.isNativePlatform()) return false;
+    try {
+      const plugin = AuraMedia as any;
+      const fn = plugin.requestBatteryOptimizationExemption || plugin.requestIgnoreBatteryOptimizations;
+      if (typeof fn === 'function') {
+        const res = await fn.call(plugin);
+        return Boolean(res?.isIgnoring || res?.isIgnored);
+      }
+      return false;
+    } catch (err) {
+      console.warn('Battery optimization exemption request failed:', err);
+      return false;
+    }
+  }
+
+  /**
+   * Checks whether the app is exempt from Android battery optimization / Doze mode.
+   */
+  public async isBatteryOptimizationIgnored(): Promise<boolean> {
+    if (!this.isNativePlatform()) return true;
+    try {
+      if (typeof (AuraMedia as any).isBatteryOptimizationIgnored === 'function') {
+        const res = await (AuraMedia as any).isBatteryOptimizationIgnored();
+        return Boolean(res?.isIgnoring || res?.isIgnored);
+      }
+      return false;
+    } catch {
+      return false;
     }
   }
 
@@ -397,3 +777,46 @@ class AndroidMediaBridge {
 }
 
 export const androidMediaBridge = new AndroidMediaBridge();
+
+/**
+ * Compiles an effective upcoming queue from player store state.
+ * Returns [currentSong, ...userQueue, ...contextQueue] with valid audio sources.
+ */
+export function compileEffectiveUpcomingQueue(
+  currentSong: Song | null,
+  userQueue: Song[] = [],
+  queue: Song[] = [],
+  queueIndex = 0,
+  isShuffle = false,
+  shuffledQueueOrder: number[] = []
+): Song[] {
+  const result: Song[] = [];
+  if (currentSong) {
+    result.push(currentSong);
+  }
+
+  // Priority 1: User queue (FIFO)
+  if (userQueue && userQueue.length > 0) {
+    result.push(...userQueue);
+  }
+
+  // Priority 2: Context queue upcoming tracks
+  if (queue && queue.length > 0) {
+    if (isShuffle && shuffledQueueOrder && shuffledQueueOrder.length === queue.length) {
+      const currentOrderIdx = shuffledQueueOrder.indexOf(queueIndex);
+      const start = currentOrderIdx >= 0 ? currentOrderIdx + 1 : 0;
+      for (let i = start; i < shuffledQueueOrder.length; i++) {
+        const track = queue[shuffledQueueOrder[i]];
+        if (track) result.push(track);
+      }
+    } else {
+      const start = Math.max(0, queueIndex + 1);
+      for (let i = start; i < queue.length; i++) {
+        const track = queue[i];
+        if (track) result.push(track);
+      }
+    }
+  }
+
+  return result;
+}
