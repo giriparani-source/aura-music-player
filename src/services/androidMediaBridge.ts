@@ -80,6 +80,24 @@ export interface AuraMediaPluginInterface {
   requestBatteryOptimizationExemption(): Promise<{ isIgnored: boolean; isIgnoring: boolean; requested?: boolean }>;
   requestIgnoreBatteryOptimizations(): Promise<{ isIgnored: boolean; isIgnoring: boolean; requested?: boolean }>;
   isBatteryOptimizationIgnored(): Promise<{ isIgnored: boolean; isIgnoring: boolean }>;
+
+  getPendingShortcut?(): Promise<{ target: string | null }>;
+}
+
+export type AppShortcutTarget = 'liked_songs' | 'search' | 'auraflow' | 'live_radio';
+export type AppShortcutCallback = (target: AppShortcutTarget) => void;
+
+const VALID_SHORTCUT_TARGETS: ReadonlySet<string> = new Set<AppShortcutTarget>([
+  'liked_songs',
+  'search',
+  'auraflow',
+  'live_radio'
+]);
+
+export function parseAppShortcutTarget(raw: string | null | undefined): AppShortcutTarget | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return VALID_SHORTCUT_TARGETS.has(normalized) ? (normalized as AppShortcutTarget) : null;
 }
 
 export type MediaActionCallback = (action: string, position?: number) => void;
@@ -173,6 +191,7 @@ class AndroidMediaBridge {
   private trackTransitionListeners: Set<TrackTransitionCallback> = new Set();
   private needMoreTracksListeners: Set<NeedMoreTracksCallback> = new Set();
   private screenWakeSyncListeners: Set<ScreenWakeSyncCallback> = new Set();
+  private shortcutListeners: Set<AppShortcutCallback> = new Set();
 
   // In-memory fallback queue for non-native platforms (Node test / Web)
   private fallbackQueue: NativeQueueTrack[] = [];
@@ -250,9 +269,62 @@ class AndroidMediaBridge {
           this.dispatchNeedMoreTracks(data);
         }
       });
+
+      (AuraMedia as any).addListener?.('appShortcut', (data: { target?: string }) => {
+        const parsed = parseAppShortcutTarget(data?.target);
+        if (parsed) {
+          this.dispatchAppShortcut(parsed);
+        }
+      });
     } catch (err) {
       console.warn('Native queue listeners notice:', err);
     }
+  }
+
+  public onAppShortcut(cb: AppShortcutCallback): () => void {
+    this.shortcutListeners.add(cb);
+    return () => {
+      this.shortcutListeners.delete(cb);
+    };
+  }
+
+  public dispatchAppShortcut(target: AppShortcutTarget) {
+    this.shortcutListeners.forEach((listener) => {
+      try {
+        listener(target);
+      } catch (e) {
+        console.warn('Error in appShortcut listener:', e);
+      }
+    });
+  }
+
+  public async consumePendingShortcut(): Promise<AppShortcutTarget | null> {
+    if (this.isNativePlatform()) {
+      try {
+        const result = await (AuraMedia as any).getPendingShortcut?.();
+        const parsed = parseAppShortcutTarget(result?.target);
+        if (parsed) return parsed;
+      } catch (err) {
+        console.warn('getPendingShortcut notice:', err);
+      }
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const raw = params.get('shortcut');
+        const parsed = parseAppShortcutTarget(raw);
+        if (parsed) {
+          params.delete('shortcut');
+          const nextSearch = params.toString();
+          const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+          window.history.replaceState(window.history.state, '', nextUrl);
+          return parsed;
+        }
+      } catch {
+        // Ignore URL parsing errors
+      }
+    }
+    return null;
   }
 
   public onPlaybackProgress(cb: NativeProgressCallback): () => void {

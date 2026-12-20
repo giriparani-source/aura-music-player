@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState, useEffect, useCallback } from 'react';
 import {
   Play,
   Pause,
@@ -21,6 +21,7 @@ import {
   Download,
   CheckCircle2,
   Loader2,
+  X,
   Infinity as InfinityIcon
 } from 'lucide-react';
 import { usePlayerStore } from '../../store/usePlayerStore';
@@ -28,6 +29,15 @@ import { useLibraryStore } from '../../store/useLibraryStore';
 import { useJamStore } from '../../store/useJamStore';
 import { useTranslation } from '../../i18n';
 import { formatTime } from '../../utils/formatters';
+import {
+  MINI_PLAYER_GESTURE_THRESHOLDS,
+  MiniPlayerDragAxis,
+  MiniPlayerSwipeAction,
+  computeMiniPlayerDragStyle,
+  isMiniPlayerDoubleTap,
+  resolveMiniPlayerDragAxis,
+  resolveMiniPlayerSwipeAction
+} from '../../utils/miniPlayerGestures';
 import { Artwork } from '../common/Artwork';
 import { SleepTimerMenu } from './SleepTimerMenu';
 
@@ -82,6 +92,7 @@ export const BottomPlayer: React.FC = () => {
   const userQueue = usePlayerStore((s) => s.userQueue);
   const isQueueOpen = usePlayerStore((s) => s.isQueueOpen);
   const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const dismissPlayer = usePlayerStore((s) => s.dismissPlayer);
   const nextSong = usePlayerStore((s) => s.nextSong);
   const previousSong = usePlayerStore((s) => s.previousSong);
   const setVolume = usePlayerStore((s) => s.setVolume);
@@ -110,6 +121,199 @@ export const BottomPlayer: React.FC = () => {
   const dlState = useLibraryStore((s) => currentSong ? s.downloadingStates[currentSong.id] : undefined);
   const isDownloading = dlState?.status === 'downloading';
 
+  // Mobile mini-player gesture state (swipe left/right next/prev, swipe down dismiss, double-tap artwork like)
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number; opacity: number }>({
+    x: 0,
+    y: 0,
+    opacity: 1
+  });
+  const [isDragging, setIsDragging] = useState(false);
+  const [gestureHint, setGestureHint] = useState<MiniPlayerSwipeAction>(null);
+  const [showHeartBurst, setShowHeartBurst] = useState(false);
+  const [heartBurstLiked, setHeartBurstLiked] = useState(true);
+
+  const touchStartRef = useRef<{ x: number; y: number; axis: MiniPlayerDragAxis; active: boolean }>({
+    x: 0,
+    y: 0,
+    axis: null,
+    active: false
+  });
+  const suppressNextClickRef = useRef(false);
+  const lastArtworkTapRef = useRef(0);
+  const artworkTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const heartBurstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resetAnimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (artworkTapTimerRef.current) clearTimeout(artworkTapTimerRef.current);
+      if (heartBurstTimerRef.current) clearTimeout(heartBurstTimerRef.current);
+      if (resetAnimTimerRef.current) clearTimeout(resetAnimTimerRef.current);
+    };
+  }, []);
+
+  const triggerHaptic = useCallback((pattern: number | number[]) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(pattern);
+      }
+    } catch {
+      // Ignore unsupported haptic APIs
+    }
+  }, []);
+
+  const resetDragVisuals = useCallback(() => {
+    setIsDragging(false);
+    setGestureHint(null);
+    setDragOffset({ x: 0, y: 0, opacity: 1 });
+  }, []);
+
+  const handleMiniTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, a')) {
+      touchStartRef.current.active = false;
+      return;
+    }
+    const touch = e.touches[0];
+    touchStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      axis: null,
+      active: true
+    };
+    suppressNextClickRef.current = false;
+    setGestureHint(null);
+  }, []);
+
+  const handleMiniTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    if (!start.active || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+
+    const axis = resolveMiniPlayerDragAxis(dx, dy, start.axis);
+    if (!axis) return;
+
+    start.axis = axis;
+    suppressNextClickRef.current = true;
+    setIsDragging(true);
+
+    if (axis === 'y' && e.cancelable) {
+      e.preventDefault();
+    }
+
+    const offset = computeMiniPlayerDragStyle(dx, dy, axis);
+    setDragOffset(offset);
+    setGestureHint(resolveMiniPlayerSwipeAction(dx, dy, axis));
+  }, []);
+
+  const handleMiniTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = touchStartRef.current;
+      if (!start.active) return;
+      start.active = false;
+
+      if (!start.axis || e.changedTouches.length === 0) {
+        resetDragVisuals();
+        return;
+      }
+
+      const touch = e.changedTouches[0];
+      const dx = touch.clientX - start.x;
+      const dy = touch.clientY - start.y;
+      const action = resolveMiniPlayerSwipeAction(dx, dy, start.axis);
+
+      if (action === 'next') {
+        triggerHaptic(12);
+        setIsDragging(false);
+        setDragOffset({ x: -160, y: 0, opacity: 0.35 });
+        if (resetAnimTimerRef.current) clearTimeout(resetAnimTimerRef.current);
+        resetAnimTimerRef.current = setTimeout(() => {
+          nextSong();
+          setDragOffset({ x: 0, y: 0, opacity: 1 });
+          setGestureHint(null);
+        }, 120);
+      } else if (action === 'prev') {
+        triggerHaptic(12);
+        setIsDragging(false);
+        setDragOffset({ x: 160, y: 0, opacity: 0.35 });
+        if (resetAnimTimerRef.current) clearTimeout(resetAnimTimerRef.current);
+        resetAnimTimerRef.current = setTimeout(() => {
+          previousSong();
+          setDragOffset({ x: 0, y: 0, opacity: 1 });
+          setGestureHint(null);
+        }, 120);
+      } else if (action === 'dismiss') {
+        triggerHaptic([10, 25, 10]);
+        setIsDragging(false);
+        setDragOffset({ x: 0, y: 120, opacity: 0 });
+        if (resetAnimTimerRef.current) clearTimeout(resetAnimTimerRef.current);
+        resetAnimTimerRef.current = setTimeout(() => {
+          dismissPlayer();
+          setDragOffset({ x: 0, y: 0, opacity: 1 });
+          setGestureHint(null);
+        }, 140);
+      } else {
+        resetDragVisuals();
+      }
+    },
+    [dismissPlayer, nextSong, previousSong, resetDragVisuals, triggerHaptic]
+  );
+
+  const handleMiniTouchCancel = useCallback(() => {
+    touchStartRef.current.active = false;
+    resetDragVisuals();
+  }, [resetDragVisuals]);
+
+  const handleMiniInfoClick = useCallback(() => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    setNowPlayingOpen(true);
+  }, [setNowPlayingOpen]);
+
+  const handleArtworkTap = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      if (!currentSong) return;
+
+      const now = Date.now();
+      if (isMiniPlayerDoubleTap(lastArtworkTapRef.current, now)) {
+        lastArtworkTapRef.current = 0;
+        if (artworkTapTimerRef.current) {
+          clearTimeout(artworkTapTimerRef.current);
+          artworkTapTimerRef.current = null;
+        }
+        const willLike = !currentSong.isFavorite;
+        setHeartBurstLiked(willLike);
+        toggleFavorite(currentSong.id, currentSong);
+        triggerHaptic(15);
+        setShowHeartBurst(true);
+        if (heartBurstTimerRef.current) clearTimeout(heartBurstTimerRef.current);
+        heartBurstTimerRef.current = setTimeout(() => {
+          setShowHeartBurst(false);
+        }, 650);
+        return;
+      }
+
+      lastArtworkTapRef.current = now;
+      if (artworkTapTimerRef.current) clearTimeout(artworkTapTimerRef.current);
+      artworkTapTimerRef.current = setTimeout(() => {
+        artworkTapTimerRef.current = null;
+        lastArtworkTapRef.current = 0;
+        setNowPlayingOpen(true);
+      }, MINI_PLAYER_GESTURE_THRESHOLDS.doubleTapMs);
+    },
+    [currentSong, setNowPlayingOpen, toggleFavorite, triggerHaptic]
+  );
+
   if (!currentSong) {
     return null;
   }
@@ -119,16 +323,78 @@ export const BottomPlayer: React.FC = () => {
       {/* ========================================================================= */}
       {/* 1. MOBILE FLOATING MINI PLAYER (< sm) — Stitch Frosted Dock (GPU Optimized)*/}
       {/* ========================================================================= */}
-      <div className="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] left-2.5 right-2.5 sm:hidden h-16 rounded-2xl bg-[#1a1726] border border-white/[0.12] shadow-[0_12px_40px_rgba(0,0,0,0.85)] flex flex-col justify-between overflow-hidden z-40 select-none transform-gpu will-change-transform">
+      <div
+        onTouchStart={handleMiniTouchStart}
+        onTouchMove={handleMiniTouchMove}
+        onTouchEnd={handleMiniTouchEnd}
+        onTouchCancel={handleMiniTouchCancel}
+        style={{
+          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)`,
+          opacity: dragOffset.opacity,
+          transition: isDragging ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease',
+          touchAction: 'none'
+        }}
+        className={`fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] left-2.5 right-2.5 sm:hidden h-16 rounded-2xl bg-[#1a1726] border shadow-[0_12px_40px_rgba(0,0,0,0.85)] flex flex-col justify-between overflow-hidden z-40 select-none transform-gpu will-change-transform ${
+          gestureHint === 'dismiss'
+            ? 'border-rose-500/60'
+            : gestureHint === 'next' || gestureHint === 'prev'
+            ? 'border-[#00f1fd]/60'
+            : 'border-white/[0.12]'
+        }`}
+      >
+        {/* Subtle Directional Gesture Feedback Badge */}
+        {gestureHint && (
+          <div className="absolute inset-0 pointer-events-none z-20 flex items-center justify-center bg-black/35">
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold shadow-lg border ${
+                gestureHint === 'dismiss'
+                  ? 'bg-rose-600/90 text-white border-rose-400/50'
+                  : 'bg-[#1c1b22]/95 text-[#00f1fd] border-[#00f1fd]/40'
+              }`}
+            >
+              {gestureHint === 'next' && (
+                <>
+                  <span>Next</span>
+                  <SkipForward size={13} />
+                </>
+              )}
+              {gestureHint === 'prev' && (
+                <>
+                  <SkipBack size={13} />
+                  <span>Previous</span>
+                </>
+              )}
+              {gestureHint === 'dismiss' && (
+                <>
+                  <X size={13} />
+                  <span>Dismiss</span>
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
         <div className="flex items-center justify-between w-full h-full px-2.5 gap-2.5">
-          {/* Track Artwork & Info (Tapping smoothly opens Now Playing Modal) */}
+          {/* Track Artwork & Info (Tap opens Now Playing, double-tap artwork likes) */}
           <div
-            onClick={() => setNowPlayingOpen(true)}
+            onClick={handleMiniInfoClick}
             className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer active:scale-[0.98] transition-transform"
           >
-            <div className="w-11 h-11 rounded-xl overflow-hidden shrink-0 shadow-md relative bg-[#2a2931]">
+            <div
+              onClick={handleArtworkTap}
+              aria-label="Track artwork — tap to expand, double-tap to like"
+              className="w-11 h-11 rounded-xl overflow-hidden shrink-0 shadow-md relative bg-[#2a2931]"
+            >
               <Artwork src={currentSong.coverArt || currentSong.artwork} title={currentSong.title} artist={currentSong.artist} size="sm" />
               <div className="absolute inset-0 bg-[#9d4edd]/10 mix-blend-screen pointer-events-none" />
+              {showHeartBurst && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black/50 pointer-events-none">
+                  <Heart
+                    size={22}
+                    className={`animate-ping ${heartBurstLiked ? 'fill-rose-500 text-rose-500' : 'text-white'}`}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="min-w-0 flex-1">
