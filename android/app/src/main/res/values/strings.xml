@@ -1,7 +1,17 @@
-<?xml version='1.0' encoding='utf-8'?>
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Aura Music</string>
     <string name="title_activity_main">Aura Music</string>
     <string name="package_name">com.aura.musicplayer</string>
     <string name="custom_url_scheme">com.aura.musicplayer</string>
+
+    <!-- Android App Shortcut Labels -->
+    <string name="shortcut_liked_short">Liked Songs</string>
+    <string name="shortcut_liked_long">Open Liked Songs</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search Music</string>
+    <string name="shortcut_auraflow_short">AuraFlow</string>
+    <string name="shortcut_auraflow_long">Start AuraFlow Radio</string>
+    <string name="shortcut_radio_short">Live Radio</string>
+    <string name="shortcut_radio_long">Listen to Live Radio</string>
 </resources>

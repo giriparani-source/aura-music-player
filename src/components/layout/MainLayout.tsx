@@ -13,9 +13,11 @@ import { useJamStore } from '../../store/useJamStore';
 import { useProfileStore } from '../../store/useProfileStore';
 import {
   androidMediaBridge,
+  AppShortcutTarget,
   registerBackButtonHandler
 } from '../../services/androidMediaBridge';
 import { audioService } from '../../services/audioService';
+import { TOP_50_TRACKS } from '../../services/inbuiltPlaylistsService';
 
 // Code-split heavy views and modals with React.lazy() for fast initial load
 const HomeView = lazy(() => import('../views/HomeView').then((m) => ({ default: m.HomeView })));
@@ -183,10 +185,61 @@ export const MainLayout: React.FC = () => {
       return false;
     });
 
+    const applyAppShortcut = (target: AppShortcutTarget) => {
+      const library = useLibraryStore.getState();
+      const player = usePlayerStore.getState();
+
+      // Close open overlays so the shortcut destination is immediately visible
+      if (player.isQueueOpen) player.setQueueOpen(false);
+      if (player.isNowPlayingOpen) player.setNowPlayingOpen(false);
+      useJamStore.getState().setJamModalOpen(false);
+      useProfileStore.getState().setProfileModalOpen(false);
+
+      switch (target) {
+        case 'liked_songs':
+          library.setActiveTab('library');
+          library.setLibrarySubTab('playlists');
+          library.setActivePlaylistId('smart-favorites');
+          break;
+        case 'search':
+          library.setActiveTab('search');
+          break;
+        case 'live_radio':
+          library.setActiveTab('radio');
+          break;
+        case 'auraflow': {
+          library.setActiveTab('home');
+          player.setAuraFlow(true);
+          if (!player.currentSong) {
+            const seedPool = library.songs.length > 0 ? library.songs : TOP_50_TRACKS;
+            if (seedPool.length > 0) {
+              const queueSlice = seedPool.slice(0, 20);
+              const seedIdx = Math.floor(Math.random() * queueSlice.length);
+              const seed = queueSlice[seedIdx];
+              player.playSong({ ...seed, isAuraFlow: true }, queueSlice, seedIdx).catch(() => {});
+            }
+          } else if (!player.isPlaying) {
+            player.togglePlay();
+          }
+          break;
+        }
+      }
+    };
+
+    let shortcutReceivedLive = false;
+    const unsubscribeShortcut = androidMediaBridge.onAppShortcut((target) => {
+      shortcutReceivedLive = true;
+      applyAppShortcut(target);
+    });
+
     const initApp = async () => {
       await loadLibrary();
       // Restore previous Spotify-style playback session (last song, exact position, queue)
       await usePlayerStore.getState().restorePlaybackSession();
+      const pendingShortcut = await androidMediaBridge.consumePendingShortcut();
+      if (pendingShortcut && !shortcutReceivedLive) {
+        applyAppShortcut(pendingShortcut);
+      }
     };
     initApp();
     androidMediaBridge.init();
@@ -240,6 +293,7 @@ export const MainLayout: React.FC = () => {
       window.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handleSaveSession);
       window.removeEventListener('beforeunload', handleSaveSession);
+      unsubscribeShortcut();
       unsubscribe();
     };
   }, [loadLibrary]);

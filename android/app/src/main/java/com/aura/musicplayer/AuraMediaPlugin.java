@@ -33,6 +33,7 @@ import java.util.List;
 public class AuraMediaPlugin extends Plugin {
     private static final String TAG = "AuraMediaPlugin";
     private static AuraMediaPlugin instance;
+    private static volatile String pendingShortcut = null;
 
     // Embedded loopback HTTP receiver for streaming offline audio blobs to flash storage
     private ServerSocket localServerSocket;
@@ -250,6 +251,25 @@ public class AuraMediaPlugin extends Plugin {
             data.put("currentIndex", currentIndex);
             instance.notifyListeners("needMoreTracks", data);
         }
+    }
+
+    public static void dispatchAppShortcut(String target) {
+        if (target == null || target.isEmpty()) return;
+        pendingShortcut = target;
+        if (instance != null) {
+            JSObject data = new JSObject();
+            data.put("target", target);
+            instance.notifyListeners("appShortcut", data);
+        }
+    }
+
+    @PluginMethod
+    public void getPendingShortcut(PluginCall call) {
+        String target = pendingShortcut;
+        pendingShortcut = null;
+        JSObject ret = new JSObject();
+        ret.put("target", target);
+        call.resolve(ret);
     }
 
     @PluginMethod

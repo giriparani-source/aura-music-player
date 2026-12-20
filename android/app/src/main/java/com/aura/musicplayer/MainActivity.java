@@ -1,8 +1,10 @@
 package com.aura.musicplayer;
 
 import android.Manifest;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -32,6 +34,32 @@ public class MainActivity extends BridgeActivity {
         configureSystemBars();
         configureWebView();
         requestAppPermissionsIfNeeded();
+        handleShortcutIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShortcutIntent(intent);
+    }
+
+    private void handleShortcutIntent(Intent intent) {
+        if (intent == null) return;
+        String shortcut = intent.getStringExtra("aura_shortcut");
+        if (shortcut == null || shortcut.isEmpty()) {
+            Uri data = intent.getData();
+            if (data != null && "auramusic".equals(data.getScheme()) && "shortcut".equals(data.getHost())) {
+                String path = data.getPath();
+                if (path != null && path.length() > 1) {
+                    shortcut = path.substring(1);
+                }
+            }
+        }
+        if (shortcut != null && !shortcut.isEmpty()) {
+            intent.removeExtra("aura_shortcut");
+            AuraMediaPlugin.dispatchAppShortcut(shortcut);
+        }
     }
 
     private void configureSystemBars() {

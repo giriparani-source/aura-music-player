@@ -69,6 +69,7 @@ export interface PlayerStoreState {
   playSong: (song: Song, customQueue?: Song[], targetIndex?: number) => Promise<void>;
   playBatch: (songs: Song[]) => Promise<void>;
   togglePlay: () => void;
+  dismissPlayer: () => void;
   seek: (seconds: number) => void;
   setVolume: (level: number) => void;
   toggleMute: () => void;
@@ -874,6 +875,22 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       const { currentSong } = get();
       audioService.togglePlay(currentSong);
       persistCurrentSessionImmediate();
+    },
+
+    dismissPlayer: () => {
+      audioService.pause();
+      if (androidMediaBridge.isNativePlatform()) {
+        androidMediaBridge.stopNative().catch(() => {});
+      }
+      playbackSessionService.clearSession().catch(() => {});
+      set({
+        currentSong: null,
+        isPlaying: false,
+        currentTime: 0,
+        duration: 0,
+        isNowPlayingOpen: false,
+        isQueueOpen: false
+      });
     },
 
     seek: (seconds: number) => {
